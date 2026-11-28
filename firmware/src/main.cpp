@@ -1,13 +1,16 @@
 // Sydney bus sign: Adafruit Matrix Portal S3 driving two chained 64x32 RGB
 // LED panels (128x32 pixels in all).
 //
-// Top two rows: next buses from STOP_TOP. Bottom two rows: STOP_BOTTOM.
+// The left panel shows the next buses from STOP_LEFT and the right panel those
+// from STOP_RIGHT, drawn by one of the themes in themes.h. The UP and DOWN
+// buttons step through the themes, and the choice is remembered.
 // Settings (WiFi, API key, stops, brightness, night hours) come from
 // ../settings.toml when the firmware is built.
 //
 // While running, http://bussign.local/ (or the sign's address) shows its status
-// and a text copy of what is on the panels. Sending "s" over USB serial prints
-// the same. If OTA_PASSWORD is set, new firmware can be uploaded over WiFi at
+// and a text copy of what is on the panels, and /theme lists and changes the
+// theme. Over USB serial, "s" prints the status and "u"/"d" act as the
+// buttons. If OTA_PASSWORD is set, new firmware can be uploaded over WiFi at
 // /update (user name "sign").
 
 #include <Arduino.h>
@@ -15,6 +18,7 @@
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <HTTPUpdateServer.h>
+#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -29,6 +33,7 @@
 #include "busdata.h"
 #include "ca_cert.h"
 #include "signlayout.h"
+#include "themes.h"
 
 // Last, so its macros can't rename anything inside the headers above.
 #include "settings.h"
@@ -45,11 +50,27 @@
 #ifndef TFNSW_API_KEY
 #define TFNSW_API_KEY ""
 #endif
-#ifndef STOP_TOP
-#define STOP_TOP "206530"  // Pacific Hwy opp Crows Nest Station
+// One stop per panel. STOP_TOP and STOP_BOTTOM are the names from when the
+// sign's layout was two rows per stop; settings files that use them still work.
+#ifndef STOP_LEFT
+#ifdef STOP_TOP
+#define STOP_LEFT STOP_TOP
+#else
+#define STOP_LEFT "206530"  // Pacific Hwy opp Crows Nest Station
 #endif
-#ifndef STOP_BOTTOM
-#define STOP_BOTTOM "206515"  // Crows Nest Station, Pacific Hwy
+#endif
+#ifndef STOP_RIGHT
+#ifdef STOP_BOTTOM
+#define STOP_RIGHT STOP_BOTTOM
+#else
+#define STOP_RIGHT "206515"  // Crows Nest Station, Pacific Hwy
+#endif
+#endif
+#ifndef HEADING_LEFT
+#define HEADING_LEFT "NORTHBOUND"
+#endif
+#ifndef HEADING_RIGHT
+#define HEADING_RIGHT "SOUTHBOUND"
 #endif
 #ifndef BRIGHTNESS
 #define BRIGHTNESS 60  // percent
@@ -74,6 +95,7 @@
 #endif
 
 static const char HOSTNAME[] = "bussign";
+static const char FIRST_THEME[] = "SMALL";  // until another is chosen
 static const int64_t STALE_AFTER = 5 * 60;  // stop showing times this old
 static const int REFRESH = REFRESH_SECONDS < 20 ? 20 : REFRESH_SECONDS;
 
@@ -247,12 +269,19 @@ static Fetch fetchStop(const char *stopId,
 
 // ---------------------------------------------------------------- the sign
 
-static std::vector<busdata::Departure> topStop, bottomStop;
+static const bool configured = CIRCUITPY_WIFI_SSID[0] && TFNSW_API_KEY[0];
+
+static std::vector<busdata::Departure> leftStop, rightStop;
 static bool haveData = false;
 static int64_t fetchedAt = 0;
 static int64_t nextFetch = 0;
 static int failures = 0;
 static const char *problem[2] = {nullptr, nullptr};  // message while no data
+static bool night = false;
+
+static Preferences preferences;
+static int theme = 0;             // index into themes::THEMES
+static uint32_t bannerUntil = 0;  // millis() until which the theme's name shows
 
 static bool isNight(int64_t now) {
   if (nightStart == nightEnd) return false;
@@ -263,12 +292,65 @@ static bool isNight(int64_t now) {
   return t >= nightStart || t < nightEnd;
 }
 
+// Draws whatever the sign should be showing right now.
+static void render() {
+  if (bannerUntil != 0) {
+    if (static_cast<int32_t>(bannerUntil - millis()) > 0) {
+      const String position = "THEME " + String(theme + 1) + " OF " +
+                              String(themes::THEME_COUNT);
+      showMessage(position.c_str(), themes::THEMES[theme].name);
+      return;
+    }
+    bannerUntil = 0;
+  }
+  if (!configured) {
+    showMessage("CHECK", "SETTINGS.TOML");
+    return;
+  }
+  if (night) {
+    blank();
+    return;
+  }
+  const int64_t mono = uptime();
+  const bool fresh =
+      wallClock.known() && haveData && mono - fetchedAt < STALE_AFTER;
+  if (!fresh) {
+    showMessage(problem[0] ? problem[0] : "LOADING",
+                problem[0] ? problem[1] : "");
+    return;
+  }
+  const int64_t now = wallClock.now(mono);
+  themes::Board board;
+  board.left = {HEADING_LEFT,
+                busdata::nextByRoute(leftStop, now, HIDE_UNDER_MINUTES,
+                                     ignoreRoutes)};
+  board.right = {HEADING_RIGHT,
+                 busdata::nextByRoute(rightStop, now, HIDE_UNDER_MINUTES,
+                                      ignoreRoutes)};
+  memset(frame, 0, sizeof frame);
+  themes::THEMES[theme].draw(put, board);
+  present();
+}
+
+// Chooses a theme (any integer: it wraps around), remembers it, and shows its
+// name for a moment.
+static void setTheme(int index) {
+  theme = ((index % themes::THEME_COUNT) + themes::THEME_COUNT) %
+          themes::THEME_COUNT;
+  preferences.putString("theme", themes::THEMES[theme].name);
+  bannerUntil = millis() + 1500;
+  if (bannerUntil == 0) bannerUntil = 1;
+  Serial.printf("theme %d of %d: %s\n", theme + 1, themes::THEME_COUNT,
+                themes::THEMES[theme].name);
+  render();
+}
+
 static void fetchBoth(int64_t mono) {
   if (!connectWifi()) {
     fail("no WiFi");
   } else {
-    Fetch result = fetchStop(STOP_TOP, topStop);
-    if (result == Fetch::Ok) result = fetchStop(STOP_BOTTOM, bottomStop);
+    Fetch result = fetchStop(STOP_LEFT, leftStop);
+    if (result == Fetch::Ok) result = fetchStop(STOP_RIGHT, rightStop);
     if (result == Fetch::Ok) {
       haveData = true;
       fetchedAt = mono;
@@ -296,32 +378,56 @@ static void fetchBoth(int64_t mono) {
 
 // Runs once a second.
 static void tick(int64_t mono) {
-  if (wallClock.known() && isNight(wallClock.now(mono))) {
-    blank();
+  night = wallClock.known() && isNight(wallClock.now(mono));
+  if (night) {
     nextFetch = 0;  // fresh data as soon as morning comes
-    return;
-  }
-
-  if (mono >= nextFetch) {
+  } else if (mono >= nextFetch) {
     fetchBoth(mono);
-    mono = uptime();
   }
+  render();
+}
 
-  const bool fresh =
-      wallClock.known() && haveData && mono - fetchedAt < STALE_AFTER;
-  if (!fresh) {
-    showMessage(problem[0] ? problem[0] : "LOADING",
-                problem[0] ? problem[1] : "");
-    return;
+// ------------------------------------------------------------------ buttons
+
+// A press is counted in an interrupt, so one made while the sign is busy
+// fetching isn't lost. An edge within 50 ms of the last one is contact bounce.
+struct Button {
+  uint8_t pin;
+  volatile uint32_t lastEdge;
+  volatile uint32_t presses;
+  uint32_t handled;
+};
+static Button upButton = {PIN_BUTTON_UP, 0, 0, 0};
+static Button downButton = {PIN_BUTTON_DOWN, 0, 0, 0};
+
+static void IRAM_ATTR onButtonEdge(void *arg) {
+  Button *button = static_cast<Button *>(arg);
+  const uint32_t now = millis();
+  const bool pressed = digitalRead(button->pin) == LOW;
+  if (pressed && now - button->lastEdge > 50) {
+    button->presses = button->presses + 1;
   }
-  const int64_t now = wallClock.now(mono);
-  memset(frame, 0, sizeof frame);
-  signlayout::drawBoard(
-      put,
-      busdata::upcoming(topStop, now, 2, HIDE_UNDER_MINUTES, ignoreRoutes),
-      busdata::upcoming(bottomStop, now, 2, HIDE_UNDER_MINUTES, ignoreRoutes),
-      now);
-  present();
+  button->lastEdge = now;
+}
+
+static void startButtons() {
+  for (Button *button : {&upButton, &downButton}) {
+    pinMode(button->pin, INPUT_PULLUP);
+    attachInterruptArg(button->pin, onButtonEdge, button, CHANGE);
+  }
+}
+
+// How many presses of this button haven't been acted on yet.
+static int newPresses(Button &button) {
+  const uint32_t presses = button.presses;
+  const int count = static_cast<int>(presses - button.handled);
+  button.handled = presses;
+  return count;
+}
+
+static void handleButtons() {
+  const int steps = newPresses(upButton) - newPresses(downButton);
+  if (steps != 0) setTheme(theme + steps);
 }
 
 // ------------------------------------------------------------------- status
@@ -366,29 +472,50 @@ static String statusText() {
                   : String("no good fetch yet");
   out += ", failures in a row " + String(failures) + ", last error: " +
          lastError + "\n";
-  out += "stops " STOP_TOP " (top, " + String(topStop.size()) +
-         " departures) and " STOP_BOTTOM " (bottom, " +
-         String(bottomStop.size()) + " departures)\n";
+  out += "stops " STOP_LEFT " (left, " + String(leftStop.size()) +
+         " departures) and " STOP_RIGHT " (right, " +
+         String(rightStop.size()) + " departures)\n";
+  out += "theme " + String(theme + 1) + " of " + String(themes::THEME_COUNT) +
+         ", " + themes::THEMES[theme].name +
+         " (the buttons change it, or see /theme)\n";
   out += "panel refresh " + String(matrix->calculated_refresh_rate) +
          " Hz, brightness " + String(constrain(BRIGHTNESS, 5, 100)) + "%\n";
   out += "last restart: " + String(restartReason()) + "\n";
   out += "updates over WiFi " +
          String(OTA_PASSWORD[0] ? "on" : "off (no OTA_PASSWORD set)") + "\n\n";
 
-  // . off, r route, d destination, l live, s scheduled, x late, e early,
-  // n notice
-  static const char CODE[] = ".rdlsxen";
+  // What the panels show, one signlayout::COLOR_CODES character per LED.
   out.reserve(out.length() + (signlayout::WIDTH + 1) * signlayout::HEIGHT);
   for (int y = 0; y < signlayout::HEIGHT; y++) {
-    for (int x = 0; x < signlayout::WIDTH; x++) out += CODE[shown[y][x]];
+    for (int x = 0; x < signlayout::WIDTH; x++) out += signlayout::COLOR_CODES[shown[y][x]];
     out += '\n';
   }
   return out;
 }
 
+// /theme lists the themes; /theme?set=2, ?set=next or ?set=prev changes it.
+static void handleThemePage() {
+  const String set = server.arg("set");
+  if (set == "next") {
+    setTheme(theme + 1);
+  } else if (set == "prev") {
+    setTheme(theme - 1);
+  } else if (set.toInt() >= 1 && set.toInt() <= themes::THEME_COUNT) {
+    setTheme(set.toInt() - 1);
+  }
+  String out = "Themes (the current one is starred). To change: /theme?set=2, "
+               "/theme?set=next or /theme?set=prev\n\n";
+  for (int i = 0; i < themes::THEME_COUNT; i++) {
+    out += String(i == theme ? "* " : "  ") + String(i + 1) + " " +
+           themes::THEMES[i].name + "\n";
+  }
+  server.send(200, "text/plain", out);
+}
+
 static void startServices() {
   MDNS.begin(HOSTNAME);
   server.on("/", [] { server.send(200, "text/plain", statusText()); });
+  server.on("/theme", handleThemePage);
   server.begin();
   if (OTA_PASSWORD[0]) updater.setup(&server, "/update", UPDATE_USER, OTA_PASSWORD);
   servicesStarted = true;
@@ -412,6 +539,9 @@ void setup() {
   ignoreRoutes = splitRoutes(IGNORE_ROUTES);
 
   startDisplay();
+  preferences.begin("sign");
+  theme = themes::find(preferences.getString("theme", FIRST_THEME).c_str());
+  startButtons();
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
@@ -423,12 +553,13 @@ void setup() {
 }
 
 void loop() {
-  static const bool configured = CIRCUITPY_WIFI_SSID[0] && TFNSW_API_KEY[0];
   static int64_t lastTick = -1;
 
   if (Serial.available()) {
     const int command = Serial.read();
     if (command == 's') Serial.print(statusText());
+    if (command == 'u') setTheme(theme + 1);
+    if (command == 'd') setTheme(theme - 1);
 #ifdef WATCHDOG_TEST
     if (command == 'h') {
       Serial.println("hanging on purpose");
@@ -437,10 +568,15 @@ void loop() {
     }
 #endif
   }
+  handleButtons();
+  // The theme's name has been up long enough: back to the buses.
+  if (bannerUntil != 0 && static_cast<int32_t>(bannerUntil - millis()) <= 0) {
+    render();
+  }
 
   if (!configured) {
-    showMessage("CHECK", "SETTINGS.TOML");
-    delay(1000);
+    render();
+    delay(50);
     return;
   }
 

@@ -8,10 +8,13 @@ CIRCUITPY_WIFI_PASSWORD = "your-wifi-password"
 # Free key from https://opendata.transport.nsw.gov.au (see README step 1)
 TFNSW_API_KEY = "paste-your-api-key-here"
 
-# Top two rows: Pacific Hwy opp Crows Nest Station (towards Chatswood / Epping / Gladesville)
-STOP_TOP = "206530"
-# Bottom two rows: Crows Nest Station, Pacific Hwy (towards City / North Sydney / Manly)
-STOP_BOTTOM = "206515"
+# Left panel: Pacific Hwy opp Crows Nest Station (towards Chatswood / Epping / Gladesville)
+STOP_LEFT = "206530"
+HEADING_LEFT = "NORTHBOUND"
+# Right panel: Crows Nest Station, Pacific Hwy (towards Manly / North Sydney / McMahons Point)
+STOP_RIGHT = "206515"
+HEADING_RIGHT = "SOUTHBOUND"
+# (STOP_TOP and STOP_BOTTOM, the older names for these two, still work.)
 
 # 5 to 100. LEDs are very bright indoors; 30-60 is usually plenty.
 BRIGHTNESS = 60

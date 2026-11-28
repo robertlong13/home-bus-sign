@@ -62,10 +62,6 @@ struct Departure {
   bool cancelled = false;
 
   int64_t when() const { return live ? estimated : planned; }
-
-  // Minutes late (+) or early (-) versus the timetable, rounded to the
-  // nearest minute; 0 if not live.
-  int delayMinutes() const;
 };
 
 std::string departureUrl(const std::string &stopId);
@@ -76,11 +72,27 @@ std::string departureUrl(const std::string &stopId);
 bool parseDepartures(const char *json, size_t length,
                      std::vector<Departure> &out);
 
-// The next `count` buses that haven't left and can still be caught,
-// soonest first.
-std::vector<Departure> upcoming(const std::vector<Departure> &departures,
-                                int64_t now, int count,
-                                int hideUnderMinutes = 0,
-                                const std::vector<std::string> &ignoreRoutes = {});
+// One upcoming bus on a route.
+struct BusTime {
+  int minutes;  // whole minutes until it leaves, 0 to 99
+  bool live;    // false when the time is from the timetable, not GPS
+};
+
+// A route's next few buses from one stop, soonest first; never empty.
+struct RouteTimes {
+  std::string route;
+  std::string dest;  // where the next bus is going
+  std::vector<BusTime> times;
+};
+
+// Groups the buses that can still be caught by route, each with its next
+// `maxTimes` buses. Cancelled trips, ignored routes and buses 100 minutes or
+// more away are left out. If more than `maxRoutes` routes have a bus coming,
+// the ones whose next bus is soonest are kept. Routes come back in timetable
+// order: numbered routes by number, then lettered ones such as "N90".
+std::vector<RouteTimes> nextByRoute(
+    const std::vector<Departure> &departures, int64_t now,
+    int hideUnderMinutes = 0, const std::vector<std::string> &ignoreRoutes = {},
+    size_t maxRoutes = 4, size_t maxTimes = 3);
 
 }  // namespace busdata

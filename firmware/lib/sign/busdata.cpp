@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstring>
 
 #include <ArduinoJson.h>
@@ -132,13 +133,6 @@ void sydneyHm(int64_t t, int &hour, int &minute) {
 
 // ---------------------------------------------------------------- departures
 
-int Departure::delayMinutes() const {
-  if (!live) return 0;
-  const int64_t diff = estimated - planned;
-  if (diff >= 0) return static_cast<int>((diff + 30) / 60);
-  return -static_cast<int>((-diff + 30) / 60);
-}
-
 std::string departureUrl(const std::string &stopId) {
   return "https://api.transport.nsw.gov.au/v1/tp/departure_mon"
          "?outputFormat=rapidJSON&coordOutputFormat=EPSG%3A4326"
@@ -203,26 +197,64 @@ bool parseDepartures(const char *json, size_t length,
   return true;
 }
 
-std::vector<Departure> upcoming(const std::vector<Departure> &departures,
-                                int64_t now, int count, int hideUnderMinutes,
-                                const std::vector<std::string> &ignoreRoutes) {
-  // 20 s of grace, so a bus shown as "1m" doesn't vanish while it still reads 1.
+// Timetable order: by leading number, then by name, with routes that don't
+// start with a number (such as "N90") after those that do.
+static bool routeBefore(const std::string &a, const std::string &b) {
+  const auto number = [](const std::string &route) {
+    long value = 0;
+    size_t i = 0;
+    while (i < route.size() && isdigit(static_cast<unsigned char>(route[i]))) {
+      value = value * 10 + (route[i++] - '0');
+    }
+    return i == 0 ? LONG_MAX : value;
+  };
+  const long na = number(a), nb = number(b);
+  return na != nb ? na < nb : a < b;
+}
+
+std::vector<RouteTimes> nextByRoute(const std::vector<Departure> &departures,
+                                    int64_t now, int hideUnderMinutes,
+                                    const std::vector<std::string> &ignoreRoutes,
+                                    size_t maxRoutes, size_t maxTimes) {
+  // 20 s of grace, so a bus shown as "1" doesn't vanish while it still reads 1.
   const int64_t cutoff = now + hideUnderMinutes * 60 - 20;
-  std::vector<Departure> keep;
+  std::vector<const Departure *> coming;
   for (const Departure &dep : departures) {
-    if (dep.when() < cutoff) continue;
+    if (dep.cancelled || dep.when() < cutoff) continue;
+    if (dep.when() - now >= 100 * 60) continue;
     if (std::find(ignoreRoutes.begin(), ignoreRoutes.end(), dep.route) !=
         ignoreRoutes.end()) {
       continue;
     }
-    keep.push_back(dep);
+    coming.push_back(&dep);
   }
-  std::stable_sort(keep.begin(), keep.end(),
-                   [](const Departure &a, const Departure &b) {
-                     return a.when() < b.when();
+  std::stable_sort(coming.begin(), coming.end(),
+                   [](const Departure *a, const Departure *b) {
+                     return a->when() < b->when();
                    });
-  if (static_cast<int>(keep.size()) > count) keep.resize(count);
-  return keep;
+
+  // Built in order of each route's next bus, so cutting the list to
+  // maxRoutes keeps the soonest.
+  std::vector<RouteTimes> routes;
+  for (const Departure *dep : coming) {
+    auto found = std::find_if(
+        routes.begin(), routes.end(),
+        [&](const RouteTimes &r) { return r.route == dep->route; });
+    if (found == routes.end()) {
+      routes.push_back({dep->route, dep->dest, {}});
+      found = routes.end() - 1;
+    }
+    if (found->times.size() < maxTimes) {
+      const int64_t seconds = std::max<int64_t>(0, dep->when() - now);
+      found->times.push_back({static_cast<int>(seconds / 60), dep->live});
+    }
+  }
+  if (routes.size() > maxRoutes) routes.resize(maxRoutes);
+  std::sort(routes.begin(), routes.end(),
+            [](const RouteTimes &a, const RouteTimes &b) {
+              return routeBefore(a.route, b.route);
+            });
+  return routes;
 }
 
 }  // namespace busdata

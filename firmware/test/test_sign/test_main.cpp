@@ -1,7 +1,8 @@
-// Tests for the time, parsing and layout logic. Run on a computer:
+// Tests for the time, parsing, layout and theme logic. Run on a computer:
 //   pio test -e native
 #include <cstring>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -10,9 +11,11 @@
 #include "busdata.h"
 #include "fixtures.h"
 #include "signlayout.h"
+#include "theme_fixtures.h"
+#include "themes.h"
 
 using busdata::Departure;
-using signlayout::Part;
+using busdata::RouteTimes;
 
 void setUp() {}
 void tearDown() {}
@@ -21,14 +24,6 @@ static std::vector<Departure> parse(const char *json) {
   std::vector<Departure> out;
   TEST_ASSERT_TRUE(busdata::parseDepartures(json, strlen(json), out));
   return out;
-}
-
-static void assertRoutes(const std::vector<std::string> &expected,
-                         const std::vector<Departure> &deps) {
-  TEST_ASSERT_EQUAL_size_t(expected.size(), deps.size());
-  for (size_t i = 0; i < expected.size(); i++) {
-    TEST_ASSERT_EQUAL_STRING(expected[i].c_str(), deps[i].route.c_str());
-  }
 }
 
 // ---------------------------------------------------------------------- time
@@ -87,7 +82,7 @@ static void test_clock_runs_on() {
   TEST_ASSERT_EQUAL_INT64(1060, clock.now(65));
 }
 
-// ---------------------------------------------------------------- departures
+// ------------------------------------------------------------------- parsing
 
 static void test_parse() {
   const std::vector<Departure> top = parse(NORTHBOUND_JSON);
@@ -96,10 +91,11 @@ static void test_parse() {
   TEST_ASSERT_EQUAL_STRING("290", top[1].route.c_str());
   TEST_ASSERT_EQUAL_STRING("Epping", top[1].dest.c_str());
   TEST_ASSERT_TRUE(top[1].live);
-  TEST_ASSERT_EQUAL(2, top[1].delayMinutes());  // 140 s late
+  TEST_ASSERT_EQUAL_INT64(140, top[1].estimated - top[1].planned);
+  TEST_ASSERT_EQUAL_INT64(top[1].estimated, top[1].when());
   TEST_ASSERT_FALSE(top[2].live);
+  TEST_ASSERT_EQUAL_INT64(top[2].planned, top[2].when());
   TEST_ASSERT_TRUE(bottom[1].cancelled);
-  TEST_ASSERT_EQUAL(-1, bottom[0].delayMinutes());  // 50 s early
 }
 
 static void test_parse_details() {
@@ -123,18 +119,6 @@ static void test_parse_details() {
   TEST_ASSERT_EQUAL_STRING("?", deps[1].route.c_str());
   TEST_ASSERT_EQUAL_STRING("", deps[1].dest.c_str());
   TEST_ASSERT_TRUE(deps[1].cancelled);
-}
-
-static void test_upcoming_skips_buses_you_cannot_catch() {
-  const std::vector<Departure> top = parse(NORTHBOUND_JSON);
-  assertRoutes({"290", "252"}, busdata::upcoming(top, FIXTURE_NOW, 2, 1));
-  assertRoutes({"144", "290"}, busdata::upcoming(top, FIXTURE_NOW, 2, 0));
-}
-
-static void test_ignore_routes() {
-  const std::vector<Departure> top = parse(NORTHBOUND_JSON);
-  assertRoutes({"290", "252"},
-               busdata::upcoming(top, FIXTURE_NOW, 2, 0, {"144"}));
 }
 
 static void test_empty_and_bad_responses() {
@@ -165,29 +149,103 @@ static void test_url() {
   TEST_ASSERT_NOT_NULL(strstr(url.c_str(), "outputFormat=rapidJSON"));
 }
 
-// -------------------------------------------------------------------- layout
+// ------------------------------------------------------------ buses by route
 
-static void assertParts(const std::vector<Part> &expected,
-                        const Departure &dep) {
-  const std::vector<Part> actual = signlayout::rightSide(dep, FIXTURE_NOW);
-  TEST_ASSERT_EQUAL_size_t(expected.size(), actual.size());
-  for (size_t i = 0; i < expected.size(); i++) {
-    TEST_ASSERT_EQUAL_STRING(expected[i].text.c_str(), actual[i].text.c_str());
-    TEST_ASSERT_EQUAL(expected[i].color, actual[i].color);
+static const int64_t NOW = FIXTURE_NOW;
+
+// A bus `seconds` away.
+static Departure bus(const char *route, int seconds, bool live = true,
+                     const char *dest = "Somewhere") {
+  Departure dep;
+  dep.route = route;
+  dep.dest = dest;
+  dep.planned = NOW + seconds;
+  dep.estimated = NOW + seconds;
+  dep.live = live;
+  return dep;
+}
+
+// "144:18L 252:11S" for routes with those next buses (L live, S scheduled).
+static std::string summary(const std::vector<RouteTimes> &routes) {
+  std::string out;
+  for (const RouteTimes &r : routes) {
+    if (!out.empty()) out += " ";
+    out += r.route + ":";
+    for (size_t i = 0; i < r.times.size(); i++) {
+      if (i) out += ",";
+      out += std::to_string(r.times[i].minutes) + (r.times[i].live ? "L" : "S");
+    }
   }
+  return out;
 }
 
-static void test_right_side() {
-  using namespace signlayout;
-  const std::vector<Departure> top = parse(NORTHBOUND_JSON);
-  const std::vector<Departure> bottom = parse(SOUTHBOUND_JSON);
-  assertParts({{"NOW", LIVE}}, top[0]);
-  assertParts({{"5m", LIVE}, {"+2", LATE}}, top[1]);
-  assertParts({{"11m", SCHEDULED}}, top[2]);
-  assertParts({{"5m", LIVE}, {"-1", EARLY}}, bottom[0]);
-  assertParts({{"CANX", LATE}}, bottom[1]);
-  assertParts({{"9:05", SCHEDULED}}, bottom[3]);
+static void assertSummary(const char *expected,
+                          const std::vector<RouteTimes> &routes) {
+  TEST_ASSERT_EQUAL_STRING(expected, summary(routes).c_str());
 }
+
+static void test_groups_by_route_in_timetable_order() {
+  const std::vector<Departure> top = parse(NORTHBOUND_JSON);
+  // The 144 leaving in 20 s can't be caught, so its next one is listed.
+  assertSummary("144:18L 252:11S 290:5L", busdata::nextByRoute(top, NOW, 1));
+  assertSummary("144:0L,18L 252:11S 290:5L", busdata::nextByRoute(top, NOW, 0));
+}
+
+static void test_cancelled_trips_are_left_out() {
+  const std::vector<RouteTimes> routes =
+      busdata::nextByRoute(parse(SOUTHBOUND_JSON), NOW, 1);
+  assertSummary("254:75S 287:14L 290:5L", routes);
+  TEST_ASSERT_EQUAL_STRING("City Sussex St", routes[2].dest.c_str());
+}
+
+static void test_ignore_routes() {
+  assertSummary("252:11S 290:5L",
+                busdata::nextByRoute(parse(NORTHBOUND_JSON), NOW, 0, {"144"}));
+}
+
+static void test_three_times_per_route_soonest_first() {
+  const std::vector<Departure> deps = {
+      bus("144", 40 * 60), bus("144", 10 * 60, false), bus("144", 30 * 60),
+      bus("144", 20 * 60), bus("144", 50 * 60)};
+  assertSummary("144:10S,20L,30L", busdata::nextByRoute(deps, NOW));
+}
+
+static void test_destination_is_the_next_bus_on_the_route() {
+  const std::vector<Departure> deps = {bus("254", 30 * 60, true, "Later"),
+                                       bus("254", 5 * 60, true, "Sooner")};
+  TEST_ASSERT_EQUAL_STRING("Sooner",
+                           busdata::nextByRoute(deps, NOW)[0].dest.c_str());
+}
+
+static void test_only_shows_buses_under_100_minutes_away() {
+  const std::vector<Departure> deps = {bus("144", 99 * 60 + 59),
+                                       bus("144", 100 * 60),
+                                       bus("252", 100 * 60)};
+  assertSummary("144:99L", busdata::nextByRoute(deps, NOW));
+}
+
+static void test_keeps_the_four_routes_with_the_soonest_buses() {
+  const std::vector<Departure> deps = {
+      bus("291", 4 * 60), bus("144", 9 * 60),  bus("252", 8 * 60),
+      bus("254", 16 * 60), bus("261", 12 * 60), bus("144", 19 * 60)};
+  assertSummary("144:9L,19L 252:8L 261:12L 291:4L",
+                busdata::nextByRoute(deps, NOW));
+  assertSummary("252:8L 291:4L", busdata::nextByRoute(deps, NOW, 0, {}, 2));
+}
+
+static void test_route_order() {
+  const std::vector<Departure> deps = {bus("N90", 60), bus("320X", 60),
+                                       bus("144", 60), bus("20", 60),
+                                       bus("320", 60)};
+  assertSummary("20:1L 144:1L 320:1L 320X:1L N90:1L",
+                busdata::nextByRoute(deps, NOW, 0, {}, 5));
+}
+
+static void test_no_buses() {
+  TEST_ASSERT_EQUAL_size_t(0, busdata::nextByRoute({}, NOW).size());
+}
+
+// ------------------------------------------------------- fonts, destinations
 
 static void test_short_dest() {
   using signlayout::shortDest;
@@ -200,31 +258,65 @@ static void test_short_dest() {
   TEST_ASSERT_EQUAL_STRING("", shortDest("").c_str());
 }
 
+static void test_dest_tag() {
+  using signlayout::destTag;
+  TEST_ASSERT_EQUAL_STRING("CHATS", destTag("Chatswood").c_str());
+  TEST_ASSERT_EQUAL_STRING("MANLY", destTag("Manly").c_str());
+  TEST_ASSERT_EQUAL_STRING("N SYD", destTag("North Sydney").c_str());
+  TEST_ASSERT_EQUAL_STRING("MCMAH", destTag("Mcmahons Point").c_str());
+  TEST_ASSERT_EQUAL_STRING("CITY", destTag("City Sussex St").c_str());
+  TEST_ASSERT_EQUAL_STRING("RNS", destTag("Royal North Shore Hospital", 4).c_str());
+  TEST_ASSERT_EQUAL_STRING("E", destTag("East").c_str());
+  TEST_ASSERT_EQUAL_STRING("", destTag("").c_str());
+}
+
 static void test_glyph_fallbacks() {
   using signlayout::glyph;
+  using signlayout::smallGlyph;
   TEST_ASSERT_EQUAL_PTR(glyph('A'), glyph('a'));  // no lower-case a
   TEST_ASSERT_TRUE(glyph('M') != glyph('m'));     // but m has its own
   TEST_ASSERT_EQUAL_PTR(glyph('?'), glyph('~'));  // unknown
+  TEST_ASSERT_EQUAL_PTR(smallGlyph('A'), smallGlyph('a'));
+  TEST_ASSERT_EQUAL_PTR(smallGlyph('?'), smallGlyph('~'));
   for (int ch = 32; ch < 127; ch++) {
     const uint8_t *rows = glyph(static_cast<char>(ch));
     for (int row = 0; row < 7; row++) TEST_ASSERT_TRUE(rows[row] < 32);
+    rows = smallGlyph(static_cast<char>(ch));
+    for (int row = 0; row < 5; row++) TEST_ASSERT_TRUE(rows[row] < 8);
   }
 }
 
-// Renders through put into 32 strings using the fixtures' character code, and
-// fails if anything is drawn outside the sign or twice on one LED.
+static void test_every_color_has_a_code() {
+  TEST_ASSERT_EQUAL_size_t(signlayout::COLOR_COUNT,
+                           strlen(signlayout::COLOR_CODES));
+  const std::set<char> codes(signlayout::COLOR_CODES,
+                             signlayout::COLOR_CODES + signlayout::COLOR_COUNT);
+  TEST_ASSERT_EQUAL_size_t(signlayout::COLOR_COUNT, codes.size());
+}
+
+// -------------------------------------------------------------------- themes
+
+// Draws into 32 strings, one COLOR_CODES character per LED, and fails if
+// anything is drawn outside the sign or twice on one LED.
 static std::vector<std::string> render(
     const std::function<void(const signlayout::Put &)> &draw) {
-  static const char CODE[] = ".rdlsxen";
   std::vector<std::string> grid(signlayout::HEIGHT,
                                 std::string(signlayout::WIDTH, '.'));
   draw([&](int x, int y, uint8_t color) {
     TEST_ASSERT_TRUE(x >= 0 && x < signlayout::WIDTH);
     TEST_ASSERT_TRUE(y >= 0 && y < signlayout::HEIGHT);
+    TEST_ASSERT_TRUE(color > 0 && color < signlayout::COLOR_COUNT);
     TEST_ASSERT_EQUAL_MESSAGE('.', grid[y][x], "two things drawn on one pixel");
-    grid[y][x] = CODE[color];
+    grid[y][x] = signlayout::COLOR_CODES[color];
   });
   return grid;
+}
+
+static std::vector<std::string> render(const char *theme,
+                                       const themes::Board &board) {
+  const themes::Theme &t = themes::THEMES[themes::find(theme)];
+  TEST_ASSERT_EQUAL_STRING(theme, t.name);
+  return render([&](const signlayout::Put &put) { t.draw(put, board); });
 }
 
 static void assertGrid(const char *const expected[32],
@@ -234,46 +326,80 @@ static void assertGrid(const char *const expected[32],
   }
 }
 
-static void test_board_matches_the_python_original() {
-  const auto top = busdata::upcoming(parse(NORTHBOUND_JSON), FIXTURE_NOW, 2, 1);
-  const auto bottom = busdata::upcoming(parse(SOUTHBOUND_JSON), FIXTURE_NOW, 2, 1);
-  assertGrid(EXPECTED_BOARD, render([&](const signlayout::Put &put) {
-    signlayout::drawBoard(put, top, bottom, FIXTURE_NOW);
-  }));
-}
-
 static void test_message_matches_the_python_original() {
   assertGrid(EXPECTED_MESSAGE, render([](const signlayout::Put &put) {
     signlayout::drawMessage(put, "NO BUS DATA", "RETRYING");
   }));
 }
 
-static void test_empty_half_says_no_buses() {
-  const auto bottom = busdata::upcoming(parse(SOUTHBOUND_JSON), FIXTURE_NOW, 1, 1);
-  assertGrid(EXPECTED_NO_BUSES, render([&](const signlayout::Put &put) {
-    signlayout::drawBoard(put, {}, bottom, FIXTURE_NOW);
-  }));
+// The expected pictures come from mockups/render.py, which also draws
+// mockups/themes.png.
+static void test_themes_match_their_pictures() {
+  const themes::Board board = sampleBoard();
+  assertGrid(EXPECTED_BIG, render("BIG", board));
+  assertGrid(EXPECTED_BIG_SORTED, render("BIG SORTED", board));
+  assertGrid(EXPECTED_SMALL, render("SMALL", board));
+  assertGrid(EXPECTED_SMALL_SORTED, render("SMALL SORTED", board));
 }
 
-static void test_long_destination_is_cut_to_fit() {
-  Departure dep;
-  dep.route = "287";
-  dep.dest = "Denistone East Extremely Long";
-  dep.planned = FIXTURE_NOW + 600;
-  dep.estimated = FIXTURE_NOW + 900;
-  dep.live = true;
-  int destRight = -1, timeLeft = signlayout::WIDTH;
-  signlayout::drawRow(
-      [&](int x, int, uint8_t color) {
-        if (color == signlayout::DEST && x > destRight) destRight = x;
-        if ((color == signlayout::LIVE || color == signlayout::LATE) &&
-            x < timeLeft) {
-          timeLeft = x;
-        }
-      },
-      0, dep, FIXTURE_NOW);
-  TEST_ASSERT_TRUE(destRight >= 0);
-  TEST_ASSERT_TRUE(timeLeft - destRight >= 4);
+static void test_a_direction_with_no_buses() {
+  themes::Board board = sampleBoard();
+  board.left.routes.clear();
+  assertGrid(EXPECTED_BIG_NO_BUSES, render("BIG", board));
+  assertGrid(EXPECTED_SMALL_NO_BUSES, render("SMALL", board));
+}
+
+static void test_every_theme_copes_with_awkward_boards() {
+  // render() fails on anything drawn off the sign or over something else.
+  std::vector<themes::Board> boards;
+
+  themes::Board wide;  // the widest of everything
+  wide.left.heading = "A HEADING THAT IS MUCH TOO LONG TO FIT";
+  wide.right.heading = "WWWWWWWWWWWWWWWWWWWW";
+  for (const char *route : {"N90X", "320X", "888", "M52X5"}) {
+    const RouteTimes r = {route, "Wollstonecraft Interchange via Everywhere",
+                          {{88, true}, {98, false}, {99, true}}};
+    wide.left.routes.push_back(r);
+    wide.right.routes.push_back(r);
+  }
+  boards.push_back(wide);
+
+  themes::Board sparse;  // one route one way, nothing the other
+  sparse.left.routes = {{"1", "", {{0, false}}}};
+  boards.push_back(sparse);
+
+  themes::Board crowded = sampleBoard();  // more routes than there are rows
+  crowded.left.routes.push_back({"999", "Nowhere", {{1, true}}});
+  crowded.left.routes.push_back({"998", "Nowhere", {{2, true}}});
+  boards.push_back(crowded);
+
+  for (const themes::Board &board : boards) {
+    for (int i = 0; i < themes::THEME_COUNT; i++) {
+      render([&](const signlayout::Put &put) {
+        themes::THEMES[i].draw(put, board);
+      });
+    }
+  }
+}
+
+static void test_sorted_themes_put_the_next_bus_first() {
+  const std::vector<RouteTimes> sorted =
+      themes::byNextBus(sampleBoard().left.routes);
+  assertSummary("291:4L,34L,64S 252:8L,38S,68S 144:9L,19L,31S 254:16L,46S",
+                sorted);
+}
+
+static void test_theme_names() {
+  std::set<std::string> names;
+  for (int i = 0; i < themes::THEME_COUNT; i++) {
+    const std::string name = themes::THEMES[i].name;
+    names.insert(name);
+    TEST_ASSERT_EQUAL(i, themes::find(name));
+    // The name is shown on the sign as a one-line message.
+    TEST_ASSERT_TRUE(signlayout::textWidth(name) <= signlayout::WIDTH);
+  }
+  TEST_ASSERT_EQUAL_size_t(themes::THEME_COUNT, names.size());
+  TEST_ASSERT_EQUAL(0, themes::find("NO SUCH THEME"));
 }
 
 int main() {
@@ -285,17 +411,27 @@ int main() {
   RUN_TEST(test_clock_runs_on);
   RUN_TEST(test_parse);
   RUN_TEST(test_parse_details);
-  RUN_TEST(test_upcoming_skips_buses_you_cannot_catch);
-  RUN_TEST(test_ignore_routes);
   RUN_TEST(test_empty_and_bad_responses);
   RUN_TEST(test_deeply_nested_response_parses);
   RUN_TEST(test_url);
-  RUN_TEST(test_right_side);
+  RUN_TEST(test_groups_by_route_in_timetable_order);
+  RUN_TEST(test_cancelled_trips_are_left_out);
+  RUN_TEST(test_ignore_routes);
+  RUN_TEST(test_three_times_per_route_soonest_first);
+  RUN_TEST(test_destination_is_the_next_bus_on_the_route);
+  RUN_TEST(test_only_shows_buses_under_100_minutes_away);
+  RUN_TEST(test_keeps_the_four_routes_with_the_soonest_buses);
+  RUN_TEST(test_route_order);
+  RUN_TEST(test_no_buses);
   RUN_TEST(test_short_dest);
+  RUN_TEST(test_dest_tag);
   RUN_TEST(test_glyph_fallbacks);
-  RUN_TEST(test_board_matches_the_python_original);
+  RUN_TEST(test_every_color_has_a_code);
   RUN_TEST(test_message_matches_the_python_original);
-  RUN_TEST(test_empty_half_says_no_buses);
-  RUN_TEST(test_long_destination_is_cut_to_fit);
+  RUN_TEST(test_themes_match_their_pictures);
+  RUN_TEST(test_a_direction_with_no_buses);
+  RUN_TEST(test_every_theme_copes_with_awkward_boards);
+  RUN_TEST(test_sorted_themes_put_the_next_bus_first);
+  RUN_TEST(test_theme_names);
   return UNITY_END();
 }

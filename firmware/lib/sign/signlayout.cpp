@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
 
 namespace signlayout {
 
@@ -12,34 +11,52 @@ const Rgb COLORS[COLOR_COUNT] = {
     {255, 210, 150},  // DEST
     {0, 230, 70},     // LIVE
     {130, 130, 150},  // SCHEDULED
-    {255, 30, 20},    // LATE
-    {0, 170, 255},    // EARLY
+    {0, 138, 42},     // LIVE_DIM
+    {78, 78, 90},     // SCHEDULED_DIM
+    {0, 150, 255},    // HEADING
+    {60, 60, 95},     // RULE
     {255, 120, 0},    // NOTICE
 };
 
+const char COLOR_CODES[COLOR_COUNT + 1] = ".rdlsgth-n";
+
+// -------------------------------------------------------------------- fonts
+
+template <int ROWS>
 struct Glyph {
   char ch;
-  uint8_t rows[7];
+  uint8_t rows[ROWS];
 };
 
-static const Glyph FONT[] = {
+static const Glyph<7> FONT[] = {
 #include "font.inc"
 };
 
-static const uint8_t *findGlyph(char ch) {
-  for (const Glyph &g : FONT) {
+static const Glyph<5> SMALL_FONT[] = {
+#include "font3x5.inc"
+};
+
+template <int ROWS, size_t N>
+static const uint8_t *findGlyph(const Glyph<ROWS> (&font)[N], char ch) {
+  for (const Glyph<ROWS> &g : font) {
     if (g.ch == ch) return g.rows;
   }
   return nullptr;
 }
 
-const uint8_t *glyph(char ch) {
-  const uint8_t *rows = findGlyph(ch);
+template <int ROWS, size_t N>
+static const uint8_t *glyphOrFallback(const Glyph<ROWS> (&font)[N], char ch) {
+  const uint8_t *rows = findGlyph(font, ch);
   if (rows == nullptr) {
-    rows = findGlyph(static_cast<char>(toupper(static_cast<unsigned char>(ch))));
+    rows = findGlyph(
+        font, static_cast<char>(toupper(static_cast<unsigned char>(ch))));
   }
-  return rows != nullptr ? rows : findGlyph('?');
+  return rows != nullptr ? rows : findGlyph(font, '?');
 }
+
+const uint8_t *glyph(char ch) { return glyphOrFallback(FONT, ch); }
+
+const uint8_t *smallGlyph(char ch) { return glyphOrFallback(SMALL_FONT, ch); }
 
 int textWidth(const std::string &text) {
   return text.empty() ? 0 : static_cast<int>(text.size()) * CHAR_W - 1;
@@ -57,6 +74,34 @@ int drawText(const Put &put, int x, int y, const std::string &text,
     x += CHAR_W;
   }
   return x;
+}
+
+void drawTextRight(const Put &put, int right, int y, const std::string &text,
+                   uint8_t color) {
+  drawText(put, right - textWidth(text) + 1, y, text, color);
+}
+
+int smallWidth(const std::string &text) {
+  return text.empty() ? 0 : static_cast<int>(text.size()) * SMALL_CHAR_W - 1;
+}
+
+int drawSmall(const Put &put, int x, int y, const std::string &text,
+              uint8_t color) {
+  for (char ch : text) {
+    const uint8_t *rows = smallGlyph(ch);
+    for (int row = 0; row < 5; row++) {
+      for (int col = 0; col < 3; col++) {
+        if (rows[row] & (4 >> col)) put(x + col, y + row, color);
+      }
+    }
+    x += SMALL_CHAR_W;
+  }
+  return x;
+}
+
+void drawSmallRight(const Put &put, int right, int y, const std::string &text,
+                    uint8_t color) {
+  drawSmall(put, right - smallWidth(text) + 1, y, text, color);
 }
 
 // ------------------------------------------------------------- destinations
@@ -122,76 +167,29 @@ std::string shortDest(const std::string &name) {
   return result;
 }
 
-// ------------------------------------------------------------------- layout
-
-std::vector<Part> rightSide(const busdata::Departure &dep, int64_t now) {
-  if (dep.cancelled) return {{"CANX", LATE}};
-
-  const int64_t secs = dep.when() - now;
-  const uint8_t color = dep.live ? LIVE : SCHEDULED;
-  std::vector<Part> parts;
-  if (secs < 60) {
-    parts.push_back({"NOW", color});
-  } else if (secs < 60 * 60) {
-    parts.push_back({std::to_string(secs / 60) + "m", color});
-  } else {
-    int hour, minute;
-    busdata::sydneyHm(dep.when(), hour, minute);
-    hour = hour % 12 == 0 ? 12 : hour % 12;
-    char text[8];
-    snprintf(text, sizeof text, "%d:%02d", hour, minute);
-    parts.push_back({text, color});
-  }
-
-  const int delay = dep.delayMinutes();
-  if (delay >= 1) {
-    parts.push_back({"+" + std::to_string(std::min(delay, 99)), LATE});
-  } else if (delay <= -1) {
-    parts.push_back({"-" + std::to_string(std::min(-delay, 99)), EARLY});
-  }
-  return parts;
-}
-
-void drawRow(const Put &put, int y, const busdata::Departure &dep, int64_t now,
-             int width) {
-  const std::string route = dep.route.substr(0, 4);
-  drawText(put, 0, y, route, ROUTE);
-  // A four-character route such as "N90X" pushes the destination right a bit.
-  const int destX = route.size() <= 3 ? CHAR_W * 4 : CHAR_W * 4 + 3;
-
-  const std::vector<Part> parts = rightSide(dep, now);
-  const int gap = 2;  // extra pixels between "5m" and "+2"
-  int chars = 0;
-  for (const Part &part : parts) chars += static_cast<int>(part.text.size());
-  const int total =
-      chars * CHAR_W - 1 + gap * (static_cast<int>(parts.size()) - 1);
-  int x = width - total;
-  for (const Part &part : parts) {
-    x = drawText(put, x, y, part.text, part.color) + gap;
-  }
-
-  // Keep at least 4 clear pixels between the destination and the time.
-  const int room = width - total - 4 - destX;
-  const int maxChars = std::max(0, (room + 1) / CHAR_W);
-  drawText(put, destX, y, shortDest(dep.dest).substr(0, maxChars), DEST);
-}
-
-void drawBoard(const Put &put, const std::vector<busdata::Departure> &top,
-               const std::vector<busdata::Departure> &bottom, int64_t now,
-               int width) {
-  const std::vector<busdata::Departure> *halves[2] = {&top, &bottom};
-  for (int half = 0; half < 2; half++) {
-    const int y0 = half * 2 * ROW_H;
-    const std::vector<busdata::Departure> &rows = *halves[half];
-    if (rows.empty()) {
-      drawText(put, 0, y0, "NO BUSES", SCHEDULED);
-      continue;
-    }
-    for (size_t i = 0; i < rows.size() && i < 2; i++) {
-      drawRow(put, y0 + static_cast<int>(i) * ROW_H, rows[i], now, width);
+std::string destTag(const std::string &name, size_t room) {
+  std::string tag = shortDest(name);
+  // A leading compass word keeps only its initial, so the place name that
+  // tells destinations apart survives the cut: "NTH SYDNEY" -> "N SYD".
+  static const char *const COMPASS[] = {"NTH", "STH", "E", "W"};
+  const size_t space = tag.find(' ');
+  if (space != std::string::npos) {
+    const std::string first = tag.substr(0, space);
+    for (const char *word : COMPASS) {
+      if (first == word) {
+        const size_t end = tag.find(' ', space + 1);
+        const std::string second = tag.substr(space + 1, end - space - 1);
+        tag = first.substr(0, 1) + " " + second.substr(0, 3);
+        break;
+      }
     }
   }
+  tag = tag.substr(0, room);
+  while (!tag.empty() && tag.back() == ' ') tag.pop_back();
+  return tag;
 }
+
+// ----------------------------------------------------------------- messages
 
 void drawMessage(const Put &put, const std::string &line1,
                  const std::string &line2, int width) {

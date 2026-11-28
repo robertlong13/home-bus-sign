@@ -1,25 +1,39 @@
 # Sydney bus sign
 
-An LED sign for above the front door showing the next two buses each way on
-Pacific Hwy, using live Transport NSW data and refreshing every 30 seconds.
+An LED sign for above the front door showing the next three buses on each
+route, each way on Pacific Hwy, using live Transport NSW data and refreshing
+every 30 seconds.
 
-![What the sign shows](preview.png)
+![The sign's four themes](mockups/themes.png)
 
-| Rows | Stop | Stop number | Buses heading to |
+| Panel | Stop | Stop number | Buses heading to |
 |---|---|---|---|
-| Top two | Pacific Hwy opp Crows Nest Station | 206530 | Chatswood, Epping, Gladesville, Ryde… |
-| Bottom two | Crows Nest Station, Pacific Hwy | 206515 | City, North Sydney, Manly, Milsons Pt… |
+| Left | Pacific Hwy opp Crows Nest Station | 206530 | Chatswood, Gladesville, Riverview, Epping |
+| Right | Crows Nest Station, Pacific Hwy | 206515 | Manly, North Sydney, McMahons Point |
 
 **Reading the sign**
 
-- **Amber number:** the route.
+- Each row is a route (amber) followed by its next three buses, in minutes from now.
 - **Green minutes:** the bus is being tracked live by GPS.
 - **Grey minutes:** timetable only, because the bus isn't sending its position.
-- **Red `+2`:** running 2 minutes late. **Blue `-1`:** running 1 minute early.
-- **Red `CANX`:** that trip is cancelled.
-- **`9:05` instead of minutes:** the next bus is more than an hour away.
+- The next bus on each route is bright, and the two after it are dimmer.
+- Up to four routes are shown each way. If more than four have a bus coming, the sign shows the four whose next bus is soonest.
+- Cancelled trips are left out, and so is any bus 100 minutes or more away.
 - Buses leaving in under a minute are hidden, because you can't catch them. You can change this with `HIDE_UNDER_MINUTES`.
 - The sign goes dark from 11:30 pm to 5:30 am, and you can change those hours too.
+
+**Themes**
+
+The **UP** and **DOWN** buttons on the Matrix Portal step through the themes.
+The sign shows the theme's name for a moment, and remembers the choice when
+it's switched off.
+
+| Theme | What it shows |
+|---|---|
+| BIG | Full-size numbers. Routes stay in number order, and the route with the next bus that way is lit white |
+| BIG SORTED | The same, with rows reordered so the soonest route is on top |
+| SMALL | Smaller letters, which make room for a heading over each direction and a short destination beside each route |
+| SMALL SORTED | The same, with the soonest route on top |
 
 The stop numbers come from the Transport NSW stop finder. Check that the routes
 on the sign match the routes printed on the stops' signs. If they
@@ -64,7 +78,7 @@ see the end of this page for why that changed.)
 
 - Copy `settings.toml.example` to `settings.toml` in this folder.
 - Fill in your WiFi name, WiFi password and the API key. The WiFi must be 2.4 GHz.
-- Stops, brightness, night hours and routes to leave off the sign are set in the same file.
+- Stops, headings, brightness, night hours and routes to leave off the sign are set in the same file.
 
 Settings are built into the firmware, so after changing `settings.toml` you
 build and upload again (step 3, or over WiFi as described below).
@@ -91,7 +105,8 @@ You'll see "CONNECTING TO WIFI", then "LOADING", then the buses.
 Once the sign is on your network, open **http://bussign.local/** (or its IP
 address) in a browser on the same network. The page shows whether WiFi and the
 bus data are working, the last error, and a text picture of what the panels
-are showing.
+are showing. **http://bussign.local/theme** lists the themes and changes the
+theme, for when the buttons are out of reach.
 
 To update the sign without unplugging it, set `OTA_PASSWORD` in
 `settings.toml` and upload once over USB. After that:
@@ -119,14 +134,27 @@ The password travels over your WiFi unencrypted, so don't reuse an important one
 
 ```plaintext
 cd firmware
-pio test -e native     # tests for the time, parsing and layout logic
+pio test -e native     # tests for the time, parsing, layout and theme logic
 ```
 
 The tests need a C++ compiler (g++) on the computer.
 
-- `firmware/lib/sign/busdata.*` covers parsing the departures, the clock and Sydney daylight saving.
-- `firmware/lib/sign/signlayout.*` holds the LED font and the layout.
-- `firmware/src/main.cpp` is the device: display, WiFi, fetching, status page.
+- `firmware/lib/sign/busdata.*` covers parsing the departures, grouping them by route, the clock and Sydney daylight saving.
+- `firmware/lib/sign/signlayout.*` holds the colors, the two LED fonts and the destination shortening.
+- `firmware/lib/sign/themes.*` holds the themes.
+- `firmware/src/main.cpp` is the device: display, WiFi, fetching, buttons, status page.
+
+**Adding a theme.** A theme is one function that draws the board of buses, plus
+a line in the `THEMES` table in `themes.cpp`. Try the layout as a picture first
+in `mockups/render.py` (needs Pillow), which draws `mockups/themes.png`:
+
+```plaintext
+python mockups/render.py              # redraw the pictures
+python mockups/render.py --fixtures   # also regenerate the tests' expected pictures
+```
+
+The tests check each built theme against its picture pixel for pixel, so a
+theme on the sign is exactly what the picture shows.
 
 Destination abbreviations (e.g. "City Sussex St" → "CITY") are at the top of
 `firmware/lib/sign/signlayout.cpp`.
@@ -150,8 +178,9 @@ for CircuitPython 9 or 10, with `tests/` and `tools/preview.py` (which draws
 `preview.png`) to go with them. It works, but on this board CircuitPython's
 panel driver flashes ghost images whenever WiFi is busy, which the sign is
 every 30 seconds. The C++ firmware uses a driver that doesn't have that
-problem. The two draw the same picture: the C++ tests compare against the
-Python layout pixel for pixel.
+problem. The CircuitPython version still has the sign's first layout, two
+buses each way with destinations and minutes late or early, and none of the
+themes.
 
 To go back, double-press **RESET**, drag the CircuitPython UF2 onto the
 `MATRXS3BOOT` drive, then copy the three `.py` files, the two libraries
