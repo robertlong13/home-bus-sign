@@ -42,8 +42,8 @@ it needs a weatherproof box.
 1. Push the Matrix Portal S3 onto the **input** connector on the back of the
    first panel. The arrows printed on the panel point away from the input.
 2. Run the ribbon cable from that panel's **output** connector to the second panel's **input**.
-3. Connect the power cables from both panels to the Matrix Portal's screw terminals
-   (red to +5V, black to GND).
+3. Connect the power cables from both panels to the Matrix Portal's two screw
+   terminals (red to +5V, black to GND). The ribbon cables carry no power.
 4. Power comes in through the Matrix Portal's USB-C port.
 
 If the left and right halves of the text end up swapped, swap the two panels'
@@ -51,37 +51,60 @@ positions. Don't change the code.
 
 ## Software setup
 
+The sign runs the C++ firmware in `firmware/`. (It started out in CircuitPython;
+see the end of this page for why that changed.)
+
 **1. Get a free Transport NSW API key**
+
 - Sign up at https://opendata.transport.nsw.gov.au.
 - Create an application and add the **Trip Planner APIs** to it.
 - Copy the API key.
 
-**2. Install CircuitPython on the Matrix Portal S3**
-- Go to https://circuitpython.org/board/adafruit_matrixportal_s3/ and follow the
-  install steps (version 9 or 10).
-- Afterwards, a USB drive called **CIRCUITPY** appears when the board is plugged in.
+**2. Settings**
 
-**3. Copy two libraries onto the board**
-- From the CircuitPython Library Bundle (https://circuitpython.org/libraries,
-  matching your CircuitPython version), copy these into `CIRCUITPY/lib/`:
-  - `adafruit_requests.mpy`
-  - `adafruit_connection_manager.mpy`
-- Or, if you have `circup` installed, run:
-  `circup install adafruit_requests adafruit_connection_manager`
+- Copy `settings.toml.example` to `settings.toml` in this folder.
+- Fill in your WiFi name, WiFi password and the API key. The WiFi must be 2.4 GHz.
+- Stops, brightness, night hours and routes to leave off the sign are set in the same file.
 
-**4. Copy this project onto the board.** Copy these three files to the top
-level of CIRCUITPY:
-- `code.py`
-- `busdata.py`
-- `signlayout.py`
+Settings are built into the firmware, so after changing `settings.toml` you
+build and upload again (step 3, or over WiFi as described below).
 
-**5. Settings**
-- Copy `settings.toml.example` to CIRCUITPY as `settings.toml`.
-- Fill in your WiFi name, WiFi password and the API key.
-- Brightness, night hours and routes to leave off the sign are set in the same file.
+**3. Build and upload**
 
-The board restarts by itself whenever you save a file. You'll see "CONNECTING TO
-WIFI", then "LOADING", then the buses.
+You need [PlatformIO](https://platformio.org/install), either the VS Code
+extension or the command line. With the board plugged in over USB:
+
+```plaintext
+cd firmware
+pio run -t upload
+```
+
+The first build downloads the ESP32 tools and takes several minutes. If the
+board is still running CircuitPython (or anything else that isn't this
+firmware), put it in bootloader mode first: hold **BOOT**, tap **RESET**,
+release **BOOT**.
+
+You'll see "CONNECTING TO WIFI", then "LOADING", then the buses.
+
+## Checking on the sign and updating it over WiFi
+
+Once the sign is on your network, open **http://bussign.local/** (or its IP
+address) in a browser on the same network. The page shows whether WiFi and the
+bus data are working, the last error, and a text picture of what the panels
+are showing.
+
+To update the sign without unplugging it, set `OTA_PASSWORD` in
+`settings.toml` and upload once over USB. After that:
+
+- In a browser, go to http://bussign.local/update, log in as user `sign` with
+  that password, and choose `firmware/.pio/build/sign/firmware.bin`.
+- Or from the command line, after `pio run` in `firmware/`:
+
+  ```plaintext
+  curl -u sign:YOUR_PASSWORD -H "Origin: http://bussign.local" -F "firmware=@.pio/build/sign/firmware.bin" http://bussign.local/update
+  ```
+
+The password travels over your WiFi unencrypted, so don't reuse an important one.
 
 ## Messages on the sign
 
@@ -92,18 +115,45 @@ WIFI", then "LOADING", then the buses.
 | NO BUS DATA / RETRYING | WiFi is fine but Transport NSW didn't answer. The last good times stay up for 5 minutes |
 | API KEY NOT ACCEPTED | The key is wrong, or the Trip Planner APIs weren't added to the application |
 
-To see detailed errors, open the board's serial console. The Mu editor or
-https://code.circuitpython.org can show it.
-
 ## For tinkering on a computer
 
-```
-python3 -m unittest discover tests     # tests for the time and layout logic
-python3 tools/preview.py               # redraws preview.png (needs Pillow)
+```plaintext
+cd firmware
+pio test -e native     # tests for the time, parsing and layout logic
 ```
 
-- `busdata.py` covers fetching and parsing the departures, the clock and Sydney daylight saving.
-- `signlayout.py` holds the LED font and the layout.
-- `code.py` is the device loop.
+The tests need a C++ compiler (g++) on the computer.
 
-Destination abbreviations (e.g. "City Sussex St" → "CITY") are at the top of `signlayout.py`.
+- `firmware/lib/sign/busdata.*` covers parsing the departures, the clock and Sydney daylight saving.
+- `firmware/lib/sign/signlayout.*` holds the LED font and the layout.
+- `firmware/src/main.cpp` is the device: display, WiFi, fetching, status page.
+
+Destination abbreviations (e.g. "City Sussex St" → "CITY") are at the top of
+`firmware/lib/sign/signlayout.cpp`.
+
+To see detailed errors, open the board's USB serial port at 115200 baud
+(`pio device monitor`). Typing `s` there prints the same status as the web page.
+
+## The panels
+
+These DFRobot panels are labelled `P4-2121-64X32-32S` with a connector marked
+HUB75-E. Unlike most 64×32 panels, they light one row at a time using five
+address lines and only half of the data pins. The firmware handles that by
+treating each panel as 64 rows tall and drawing in the top half. A different
+make of 64×32 panel would probably need that changed back in `startDisplay()`
+in `main.cpp`.
+
+## The original CircuitPython version
+
+`code.py`, `busdata.py` and `signlayout.py` are the first version of the sign,
+for CircuitPython 9 or 10, with `tests/` and `tools/preview.py` (which draws
+`preview.png`) to go with them. It works, but on this board CircuitPython's
+panel driver flashes ghost images whenever WiFi is busy, which the sign is
+every 30 seconds. The C++ firmware uses a driver that doesn't have that
+problem. The two draw the same picture: the C++ tests compare against the
+Python layout pixel for pixel.
+
+To go back, double-press **RESET**, drag the CircuitPython UF2 onto the
+`MATRXS3BOOT` drive, then copy the three `.py` files, the two libraries
+(`adafruit_requests`, `adafruit_connection_manager`) and `settings.toml` onto
+`CIRCUITPY`.

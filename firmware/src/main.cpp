@@ -1,0 +1,459 @@
+// Sydney bus sign: Adafruit Matrix Portal S3 driving two chained 64x32 RGB
+// LED panels (128x32 pixels in all).
+//
+// Top two rows: next buses from STOP_TOP. Bottom two rows: STOP_BOTTOM.
+// Settings (WiFi, API key, stops, brightness, night hours) come from
+// ../settings.toml when the firmware is built.
+//
+// While running, http://bussign.local/ (or the sign's address) shows its status
+// and a text copy of what is on the panels. Sending "s" over USB serial prints
+// the same. If OTA_PASSWORD is set, new firmware can be uploaded over WiFi at
+// /update (user name "sign").
+
+#include <Arduino.h>
+#include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <HTTPUpdateServer.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+
+#include <esp_system.h>
+#include <esp_task_wdt.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "busdata.h"
+#include "ca_cert.h"
+#include "signlayout.h"
+
+// Last, so its macros can't rename anything inside the headers above.
+#include "settings.h"
+
+// ----------------------------------------------------------------- settings
+// Defaults for anything settings.toml leaves out.
+
+#ifndef CIRCUITPY_WIFI_SSID
+#define CIRCUITPY_WIFI_SSID ""
+#endif
+#ifndef CIRCUITPY_WIFI_PASSWORD
+#define CIRCUITPY_WIFI_PASSWORD ""
+#endif
+#ifndef TFNSW_API_KEY
+#define TFNSW_API_KEY ""
+#endif
+#ifndef STOP_TOP
+#define STOP_TOP "206530"  // Pacific Hwy opp Crows Nest Station
+#endif
+#ifndef STOP_BOTTOM
+#define STOP_BOTTOM "206515"  // Crows Nest Station, Pacific Hwy
+#endif
+#ifndef BRIGHTNESS
+#define BRIGHTNESS 60  // percent
+#endif
+#ifndef HIDE_UNDER_MINUTES
+#define HIDE_UNDER_MINUTES 1
+#endif
+#ifndef REFRESH_SECONDS
+#define REFRESH_SECONDS 30
+#endif
+#ifndef NIGHT_START
+#define NIGHT_START "23:30"
+#endif
+#ifndef NIGHT_END
+#define NIGHT_END "05:30"
+#endif
+#ifndef IGNORE_ROUTES
+#define IGNORE_ROUTES ""
+#endif
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""  // empty: updating over WiFi is switched off
+#endif
+
+static const char HOSTNAME[] = "bussign";
+static const int64_t STALE_AFTER = 5 * 60;  // stop showing times this old
+static const int REFRESH = REFRESH_SECONDS < 20 ? 20 : REFRESH_SECONDS;
+
+// If the main loop stops for this long (a network call that never returns,
+// say) the watchdog restarts the sign, so it can't freeze showing old times.
+// A WiFi attempt plus two slow fetches can legitimately take about 100 s.
+#ifndef WATCHDOG_SECONDS
+#define WATCHDOG_SECONDS 180
+#endif
+
+static int nightStart, nightEnd;  // minutes after midnight, Sydney time
+static std::vector<std::string> ignoreRoutes;
+
+static int hhmmToMinutes(const char *text) {
+  int h = 0, m = 0;
+  sscanf(text, "%d:%d", &h, &m);
+  return h * 60 + m;
+}
+
+static std::vector<std::string> splitRoutes(const char *text) {
+  std::vector<std::string> out;
+  std::string current;
+  for (const char *p = text;; p++) {
+    if (*p == ',' || *p == '\0') {
+      if (!current.empty()) out.push_back(current);
+      current.clear();
+      if (*p == '\0') break;
+    } else if (*p != ' ') {
+      current += *p;
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ display
+
+// The panels (label "64X32-32S", HUB75-E) scan all 32 rows one at a time on
+// five address lines and use only the R1/G1/B1 data pins. The driver models
+// that as panels 64 rows tall whose bottom half doesn't exist, so the sign is
+// drawn in rows 0-31 of a 128x64 display.
+static HUB75_I2S_CFG::i2s_pins PINS = {
+    42, 41, 40,          // R1 G1 B1
+    38, 39, 37,          // R2 G2 B2
+    45, 36, 48, 35, 21,  // A B C D E
+    47, 14, 2};          // LAT OE CLK
+
+static MatrixPanel_I2S_DMA *matrix;
+
+// Color index on each LED: what the panels show now, and the frame being
+// drawn. Only LEDs that differ are rewritten, so a redraw never flickers.
+static uint8_t shown[signlayout::HEIGHT][signlayout::WIDTH];
+static uint8_t frame[signlayout::HEIGHT][signlayout::WIDTH];
+
+static const signlayout::Put put = [](int x, int y, uint8_t color) {
+  if (x >= 0 && x < signlayout::WIDTH && y >= 0 && y < signlayout::HEIGHT) {
+    frame[y][x] = color;
+  }
+};
+
+static void present() {
+  for (int y = 0; y < signlayout::HEIGHT; y++) {
+    for (int x = 0; x < signlayout::WIDTH; x++) {
+      if (frame[y][x] == shown[y][x]) continue;
+      const signlayout::Rgb &c = signlayout::COLORS[frame[y][x]];
+      matrix->drawPixelRGB888(x, y, c.r, c.g, c.b);
+      shown[y][x] = frame[y][x];
+    }
+  }
+}
+
+static void showMessage(const char *line1, const char *line2 = "") {
+  memset(frame, 0, sizeof frame);
+  signlayout::drawMessage(put, line1, line2);
+  present();
+}
+
+static void blank() {
+  memset(frame, 0, sizeof frame);
+  present();
+}
+
+static void startDisplay() {
+  HUB75_I2S_CFG config(64, 64, 2, PINS);
+  // With the driver's default clock phase these panels show the picture one
+  // column to the left, wrapped around, with stray pixels at the edges.
+  config.clkphase = false;
+  // Six bits per color is plenty for the sign's few colors and lets the
+  // panels refresh at about 240 Hz; at eight bits the best is about 130 Hz.
+  config.setPixelColorDepthBits(6);
+  config.min_refresh_rate = 200;
+  matrix = new MatrixPanel_I2S_DMA(config);
+  matrix->begin();
+  const int percent = constrain(BRIGHTNESS, 5, 100);
+  matrix->setBrightness8(percent * 255 / 100);
+  matrix->clearScreen();
+}
+
+// ------------------------------------------------------------------ network
+
+static WiFiClientSecure tls;
+static HTTPClient http;
+static WebServer server(80);
+static HTTPUpdateServer updater;
+static const char UPDATE_USER[] = "sign";
+static bool servicesStarted = false;
+
+static busdata::Clock wallClock;
+static String lastError = "none";
+
+static int64_t uptime() { return esp_timer_get_time() / 1000000; }
+
+static void fail(const String &what) {
+  lastError = what;
+  Serial.println("fetch failed: " + what);
+}
+
+static bool connectWifi() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  showMessage("CONNECTING", "TO WIFI");
+  WiFi.disconnect();
+  WiFi.begin(CIRCUITPY_WIFI_SSID, CIRCUITPY_WIFI_PASSWORD);
+  const uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
+    delay(100);
+  }
+  if (WiFi.status() != WL_CONNECTED) return false;
+  Serial.print("WiFi connected, address ");
+  Serial.println(WiFi.localIP());
+  return true;
+}
+
+enum class Fetch { Ok, KeyRejected, Failed };
+
+static Fetch fetchStop(const char *stopId,
+                       std::vector<busdata::Departure> &departures) {
+  const std::string url = busdata::departureUrl(stopId);
+  if (!http.begin(tls, url.c_str())) {
+    fail("could not start request");
+    return Fetch::Failed;
+  }
+  http.addHeader("Authorization", String("apikey ") + TFNSW_API_KEY);
+  const char *wanted[] = {"Date"};
+  http.collectHeaders(wanted, 1);
+
+  const int status = http.GET();
+  if (status == 401 || status == 403) {
+    http.end();
+    lastError = "API key not accepted (HTTP " + String(status) + ")";
+    Serial.println(lastError);
+    return Fetch::KeyRejected;
+  }
+  if (status != 200) {
+    fail(status > 0 ? "HTTP " + String(status)
+                    : HTTPClient::errorToString(status));
+    http.end();
+    return Fetch::Failed;
+  }
+  const String date = http.header("Date");
+  const String body = http.getString();
+  http.end();
+
+  int64_t utc;
+  if (busdata::parseHttpDate(date.c_str(), utc)) wallClock.set(utc, uptime());
+
+  if (!busdata::parseDepartures(body.c_str(), body.length(), departures)) {
+    fail("reply was not bus data (" + String(body.length()) + " bytes)");
+    return Fetch::Failed;
+  }
+  return Fetch::Ok;
+}
+
+// ---------------------------------------------------------------- the sign
+
+static std::vector<busdata::Departure> topStop, bottomStop;
+static bool haveData = false;
+static int64_t fetchedAt = 0;
+static int64_t nextFetch = 0;
+static int failures = 0;
+static const char *problem[2] = {nullptr, nullptr};  // message while no data
+
+static bool isNight(int64_t now) {
+  if (nightStart == nightEnd) return false;
+  int h, m;
+  busdata::sydneyHm(now, h, m);
+  const int t = h * 60 + m;
+  if (nightStart < nightEnd) return nightStart <= t && t < nightEnd;
+  return t >= nightStart || t < nightEnd;
+}
+
+static void fetchBoth(int64_t mono) {
+  if (!connectWifi()) {
+    fail("no WiFi");
+  } else {
+    Fetch result = fetchStop(STOP_TOP, topStop);
+    if (result == Fetch::Ok) result = fetchStop(STOP_BOTTOM, bottomStop);
+    if (result == Fetch::Ok) {
+      haveData = true;
+      fetchedAt = mono;
+      failures = 0;
+      problem[0] = problem[1] = nullptr;
+      nextFetch = mono + REFRESH;
+      return;
+    }
+    if (result == Fetch::KeyRejected) {
+      problem[0] = "API KEY";
+      problem[1] = "NOT ACCEPTED";
+      nextFetch = mono + 300;
+      return;
+    }
+  }
+  // WiFi drop, timeout or bad response: back off, and after about half an
+  // hour of nothing working, start afresh.
+  failures++;
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  problem[0] = connected ? "NO BUS DATA" : "NO WIFI";
+  problem[1] = "RETRYING";
+  nextFetch = mono + min(15 * failures, 120);
+  if (failures >= 20) ESP.restart();
+}
+
+// Runs once a second.
+static void tick(int64_t mono) {
+  if (wallClock.known() && isNight(wallClock.now(mono))) {
+    blank();
+    nextFetch = 0;  // fresh data as soon as morning comes
+    return;
+  }
+
+  if (mono >= nextFetch) {
+    fetchBoth(mono);
+    mono = uptime();
+  }
+
+  const bool fresh =
+      wallClock.known() && haveData && mono - fetchedAt < STALE_AFTER;
+  if (!fresh) {
+    showMessage(problem[0] ? problem[0] : "LOADING",
+                problem[0] ? problem[1] : "");
+    return;
+  }
+  const int64_t now = wallClock.now(mono);
+  memset(frame, 0, sizeof frame);
+  signlayout::drawBoard(
+      put,
+      busdata::upcoming(topStop, now, 2, HIDE_UNDER_MINUTES, ignoreRoutes),
+      busdata::upcoming(bottomStop, now, 2, HIDE_UNDER_MINUTES, ignoreRoutes),
+      now);
+  present();
+}
+
+// ------------------------------------------------------------------- status
+
+static const char *restartReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "restarted itself (update, or 20 failed fetches)";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "watchdog (the sign had frozen)";
+    case ESP_RST_BROWNOUT: return "power supply dipped";
+    case ESP_RST_USB: return "USB";
+    default: return "other";
+  }
+}
+
+static String statusText() {
+  const int64_t mono = uptime();
+  String out = "Sydney bus sign\n\n";
+  out += "up " + String((long)mono) + " s, free memory " +
+         String(ESP.getFreeHeap()) + " bytes (lowest " +
+         String(ESP.getMinFreeHeap()) + ", largest block " +
+         String(ESP.getMaxAllocHeap()) + "), extra RAM free " +
+         String(ESP.getFreePsram()) + " of " + String(ESP.getPsramSize()) +
+         " (lowest " + String(ESP.getMinFreePsram()) + ")\n";
+  out += "WiFi " + String(WiFi.status() == WL_CONNECTED ? "connected" : "down") +
+         ", address " + WiFi.localIP().toString() + ", signal " +
+         String(WiFi.RSSI()) + " dBm\n";
+  if (wallClock.known()) {
+    int h, m;
+    busdata::sydneyHm(wallClock.now(mono), h, m);
+    char text[32];
+    snprintf(text, sizeof text, "Sydney time %02d:%02d\n", h, m);
+    out += text;
+  } else {
+    out += "Sydney time not known yet\n";
+  }
+  out += haveData ? "last good fetch " + String((long)(mono - fetchedAt)) +
+                        " s ago"
+                  : String("no good fetch yet");
+  out += ", failures in a row " + String(failures) + ", last error: " +
+         lastError + "\n";
+  out += "stops " STOP_TOP " (top, " + String(topStop.size()) +
+         " departures) and " STOP_BOTTOM " (bottom, " +
+         String(bottomStop.size()) + " departures)\n";
+  out += "panel refresh " + String(matrix->calculated_refresh_rate) +
+         " Hz, brightness " + String(constrain(BRIGHTNESS, 5, 100)) + "%\n";
+  out += "last restart: " + String(restartReason()) + "\n";
+  out += "updates over WiFi " +
+         String(OTA_PASSWORD[0] ? "on" : "off (no OTA_PASSWORD set)") + "\n\n";
+
+  // . off, r route, d destination, l live, s scheduled, x late, e early,
+  // n notice
+  static const char CODE[] = ".rdlsxen";
+  out.reserve(out.length() + (signlayout::WIDTH + 1) * signlayout::HEIGHT);
+  for (int y = 0; y < signlayout::HEIGHT; y++) {
+    for (int x = 0; x < signlayout::WIDTH; x++) out += CODE[shown[y][x]];
+    out += '\n';
+  }
+  return out;
+}
+
+static void startServices() {
+  MDNS.begin(HOSTNAME);
+  server.on("/", [] { server.send(200, "text/plain", statusText()); });
+  server.begin();
+  if (OTA_PASSWORD[0]) updater.setup(&server, "/update", UPDATE_USER, OTA_PASSWORD);
+  servicesStarted = true;
+}
+
+// --------------------------------------------------------------------- main
+
+static void startWatchdog() {
+  esp_task_wdt_config_t config = {};
+  config.timeout_ms = WATCHDOG_SECONDS * 1000;
+  config.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&config) != ESP_OK) esp_task_wdt_init(&config);
+  enableLoopWDT();  // the Arduino core then feeds it each time loop() returns
+}
+
+void setup() {
+  Serial.begin(115200);
+  startWatchdog();
+  nightStart = hhmmToMinutes(NIGHT_START);
+  nightEnd = hhmmToMinutes(NIGHT_END);
+  ignoreRoutes = splitRoutes(IGNORE_ROUTES);
+
+  startDisplay();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  WiFi.setAutoReconnect(true);
+  tls.setCACert(TFNSW_ROOT_CA);
+  http.setReuse(true);
+  http.setConnectTimeout(20000);
+  http.setTimeout(20000);
+}
+
+void loop() {
+  static const bool configured = CIRCUITPY_WIFI_SSID[0] && TFNSW_API_KEY[0];
+  static int64_t lastTick = -1;
+
+  if (Serial.available()) {
+    const int command = Serial.read();
+    if (command == 's') Serial.print(statusText());
+#ifdef WATCHDOG_TEST
+    if (command == 'h') {
+      Serial.println("hanging on purpose");
+      for (;;) {
+      }
+    }
+#endif
+  }
+
+  if (!configured) {
+    showMessage("CHECK", "SETTINGS.TOML");
+    delay(1000);
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!servicesStarted) startServices();
+    server.handleClient();
+  }
+
+  const int64_t mono = uptime();
+  if (mono == lastTick) {
+    delay(10);
+    return;
+  }
+  lastTick = mono;
+  tick(mono);
+}

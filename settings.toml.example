@@ -1,4 +1,6 @@
-# Copy this file to the CIRCUITPY drive as settings.toml and fill it in.
+# Copy this file to settings.toml in the same folder and fill it in, then build
+# and upload the firmware (see README). The names starting CIRCUITPY_ are kept
+# from the sign's first, CircuitPython version.
 
 CIRCUITPY_WIFI_SSID = "your-wifi-name"
 CIRCUITPY_WIFI_PASSWORD = "your-wifi-password"
@@ -26,3 +28,7 @@ IGNORE_ROUTES = ""
 
 # How often to ask Transport NSW for new times (seconds, minimum 20)
 REFRESH_SECONDS = 30
+
+# Set a password to allow firmware updates over WiFi at http://bussign.local/update
+# (user name "sign"). Leave empty to switch that off.
+OTA_PASSWORD = ""

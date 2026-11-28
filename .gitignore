@@ -1,0 +1,3 @@
+# Holds the WiFi password and API key.
+settings.toml
+__pycache__/
