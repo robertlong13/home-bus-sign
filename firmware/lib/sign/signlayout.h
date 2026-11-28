@@ -20,6 +20,7 @@ enum Color : uint8_t {
   OFF,
   ROUTE,          // amber, like a bus destination blind
   DEST,           // warm white
+  DEST_DIM,       // the same, dimmer, for long runs of text
   LIVE,           // green: minutes from GPS tracking
   SCHEDULED,      // gray: timetable only, bus not tracked
   LIVE_DIM,       // the same two, for buses after the next one

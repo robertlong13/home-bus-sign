@@ -1,12 +1,13 @@
-# Reference pictures of the sign's themes, drawn as LED dots.
-#
-#   python mockups/render.py              themes.png and explored.png (needs Pillow)
-#   python mockups/render.py --fixtures   also rewrites the C++ test fixtures
-#                                         and the small font from this file
-#
-# The four themes at the top are what the firmware builds: its tests compare
-# each one, pixel for pixel, with the grids this file generates. The layouts
-# under "Explored, not built" were candidates only.
+"""Reference pictures of the sign's themes, drawn as LED dots.
+
+  python mockups/render.py              themes.png and explored.png (needs Pillow)
+  python mockups/render.py --fixtures   also rewrites the C++ test fixtures
+                                        and the small font from this file
+
+The themes in THEMES are what the firmware builds: its tests compare each
+one, pixel for pixel, with the grids this file generates. The layouts under
+"Explored, not built" were candidates only.
+"""
 import os
 import sys
 
@@ -24,6 +25,7 @@ PANEL = 64
 PALETTE = {
     "ROUTE": ((255, 120, 0), "r"),
     "DEST": ((255, 210, 150), "d"),
+    "DEST_DIM": ((191, 157, 112), "b"),
     "LIVE": ((0, 230, 70), "l"),
     "SCHEDULED": ((130, 130, 150), "s"),
     "LIVE_DIM": ((0, 138, 42), "g"),
@@ -40,12 +42,12 @@ class Canvas:
     def __init__(self):
         self.pixels = {}
 
-    def put(self, x, y, colour):
+    def put(self, x, y, color):
         if not (0 <= x < W and 0 <= y < H):
             raise ValueError("drawn off the sign at %d,%d" % (x, y))
         if (x, y) in self.pixels:
             raise ValueError("two things drawn at %d,%d" % (x, y))
-        self.pixels[(x, y)] = colour
+        self.pixels[(x, y)] = color
 
     def grid(self):
         return ["".join(PALETTE[self.pixels[(x, y)]][1]
@@ -57,20 +59,20 @@ def big_width(text):
     return len(text) * 6 - 1
 
 
-def big(cv, x, y, text, colour):
+def big(cv, x, y, text, color):
     """Draw text in the sign's 5x7 font and return the x after it."""
     for ch in text:
         glyph = signlayout.GLYPHS.get(ch) or signlayout.GLYPHS["?"]
         for row in range(7):
             for col in range(5):
                 if glyph[row] & (16 >> col):
-                    cv.put(x + col, y + row, colour)
+                    cv.put(x + col, y + row, color)
         x += 6
     return x
 
 
-def big_right(cv, right, y, text, colour):
-    big(cv, right - big_width(text) + 1, y, text, colour)
+def big_right(cv, right, y, text, color):
+    big(cv, right - big_width(text) + 1, y, text, color)
 
 
 SMALL = {
@@ -102,20 +104,20 @@ def small_width(text):
     return len(text) * 4 - 1
 
 
-def small(cv, x, y, text, colour):
+def small(cv, x, y, text, color):
     """Draw text in the 3x5 font and return the x after it."""
     for ch in text:
         rows = (SMALL.get(ch) or SMALL.get(ch.upper()) or SMALL["?"]).split()
         for row in range(5):
             for col in range(3):
                 if rows[row][col] == "1":
-                    cv.put(x + col, y + row, colour)
+                    cv.put(x + col, y + row, color)
         x += 4
     return x
 
 
-def small_right(cv, right, y, text, colour):
-    small(cv, right - small_width(text) + 1, y, text, colour)
+def small_right(cv, right, y, text, color):
+    small(cv, right - small_width(text) + 1, y, text, color)
 
 
 # -------------------------------------------------------------- sample data
@@ -145,7 +147,7 @@ def by_next_bus(routes):
     return sorted(routes, key=lambda r: r[2][0][0])
 
 
-def time_colour(live, column):
+def time_color(live, column):
     name = "LIVE" if live else "SCHEDULED"
     return name if column == 0 else name + "_DIM"
 
@@ -179,14 +181,14 @@ def big_panel(cv, x0, side, highlight):
     first = soonest(routes) if highlight else None
     for i, (route, _, times) in enumerate(routes[:4]):
         y = i * 8
-        colour = "DEST" if i == first else "ROUTE"
+        color = "DEST" if i == first else "ROUTE"
         if len(route) <= 3:
-            big(cv, x0, y, route, colour)
+            big(cv, x0, y, route, color)
         else:   # a four-character route only fits in the small font
-            small(cv, x0, y + 1, route[:4], colour)
+            small(cv, x0, y + 1, route[:4], color)
         for col, (minutes, live) in enumerate(times[:3]):
             big_right(cv, x0 + 30 + col * 14, y, str(minutes),
-                      time_colour(live, col))
+                      time_color(live, col))
 
 
 def theme_big(left, right, sort=False):
@@ -219,7 +221,7 @@ def small_panel(cv, x0, side):
         small(cv, x0 + tag_x, y, dest_tag(dest, (34 - tag_x) // 4), "DEST")
         for col, (minutes, live) in enumerate(times[:3]):
             small_right(cv, x0 + 41 + col * 10, y, str(minutes),
-                        time_colour(live, col))
+                        time_color(live, col))
 
 
 def theme_small(left, right, sort=False):
@@ -228,6 +230,34 @@ def theme_small(left, right, sort=False):
                  for s in (left, right)]
         small_panel(cv, 0, sides[0])
         small_panel(cv, 66, sides[1])
+    return draw
+
+
+def theme_wide(side):
+    """Return a function that draws one direction across both panels.
+
+    Each row is a route, its destination spelled out, then three
+    right-aligned time columns. The other direction isn't shown.
+    """
+    def draw(cv):
+        heading, routes = side
+        if not routes:
+            for y, text, color in ((8, heading[:21], "HEADING"),
+                                    (16, "NO BUSES", "SCHEDULED")):
+                big(cv, (W - big_width(text)) // 2, y, text, color)
+            return
+        first = soonest(routes)
+        for i, (route, dest, times) in enumerate(routes[:4]):
+            y = i * 8
+            color = "DEST" if i == first else "ROUTE"
+            if len(route) <= 3:
+                big(cv, 0, y, route, color)
+            else:
+                small(cv, 0, y + 1, route[:4], color)
+            big(cv, 21, y, signlayout.short_dest(dest)[:11], "DEST_DIM")
+            for col, (minutes, live) in enumerate(times[:3]):
+                big_right(cv, 99 + col * 14, y, str(minutes),
+                          time_color(live, col))
     return draw
 
 
@@ -246,6 +276,13 @@ THEMES = [
     ("SMALL SORTED", "Small font, soonest route on top",
      "The same, with rows reordered so the next bus is always first.",
      theme_small(NORTH, SOUTH, sort=True)),
+    ("NORTHBOUND BIG", "One direction across both panels: the left stop",
+     "Full-size numbers with each destination spelled out. Southbound buses "
+     "aren't shown.",
+     theme_wide(NORTH)),
+    ("SOUTHBOUND BIG", "One direction across both panels: the right stop",
+     "The same for the other direction. Northbound buses aren't shown.",
+     theme_wide(SOUTH)),
 ]
 
 
@@ -258,24 +295,10 @@ def layout_hybrid(cv):
             y = i * 8
             big(cv, x0, y, route, "DEST" if i == first else "ROUTE")
             big_right(cv, x0 + 30, y, str(times[0][0]),
-                      time_colour(times[0][1], 0))
+                      time_color(times[0][1], 0))
             for col, (minutes, live) in enumerate(times[1:]):
                 small_right(cv, x0 + 41 + col * 10, y + 2, str(minutes),
-                            time_colour(live, 1))
-
-
-def layout_full_width(side):
-    def draw(cv):
-        routes = side[1]
-        first = soonest(routes)
-        for i, (route, dest, times) in enumerate(routes):
-            y = i * 8
-            big(cv, 0, y, route, "DEST" if i == first else "ROUTE")
-            big(cv, 21, y, signlayout.short_dest(dest)[:11], "SCHEDULED")
-            for col, (minutes, live) in enumerate(times):
-                big_right(cv, 99 + col * 14, y, str(minutes),
-                          time_colour(live, col))
-    return draw
+                            time_color(live, 1))
 
 
 def layout_timeline(cv):
@@ -285,7 +308,7 @@ def layout_timeline(cv):
             y = i * 8
             big(cv, x0, y, route, "DEST" if i == first else "ROUTE")
             big_right(cv, x0 + 30, y, str(times[0][0]),
-                      time_colour(times[0][1], 0))
+                      time_color(times[0][1], 0))
             for tick in range(5, 26, 5):
                 cv.put(x0 + 33 + tick, y + 6, "RULE")
             for n, (minutes, live) in enumerate(times):
@@ -294,21 +317,18 @@ def layout_timeline(cv):
                 for dx in (0, 1):
                     for dy in range(1, 6):
                         cv.put(x0 + 33 + minutes + dx, y + dy,
-                               time_colour(live, min(n, 1)))
+                               time_color(live, min(n, 1)))
     divider(cv, 63)
 
 
+# title for the picture, note, draw function
 EXPLORED = [
-    ("B", "Next bus full size, later buses small",
+    ("Next bus full size, later buses small",
      "The second and third times drop to the small font, leaving a wide gap "
-     "between the two directions.", [layout_hybrid]),
-    ("D", "One direction at a time across both panels",
-     "Full destinations, but the sign alternates between the two directions "
-     "every few seconds (both pages shown).",
-     [layout_full_width(NORTH), layout_full_width(SOUTH)]),
-    ("E", "Next bus plus a 25-minute timeline",
+     "between the two directions.", layout_hybrid),
+    ("Next bus plus a 25-minute timeline",
      "A number for the next bus, then a bar for every bus in the next 25 "
-     "minutes; dots mark each 5 minutes.", [layout_timeline]),
+     "minutes; dots mark each 5 minutes.", layout_timeline),
 ]
 
 
@@ -329,9 +349,9 @@ def led_image(draw_fn):
     for y in range(H):
         for x in range(W):
             name = cv.pixels.get((x, y))
-            colour = PALETTE[name][0] if name else (24, 24, 24)
+            color = PALETTE[name][0] if name else (24, 24, 24)
             px, py = MARGIN + x * PITCH, MARGIN + y * PITCH
-            d.ellipse([px, py, px + DOT, py + DOT], fill=colour)
+            d.ellipse([px, py, px + DOT, py + DOT], fill=color)
     # Where the two physical panels meet.
     seam = MARGIN + PANEL * PITCH - 1
     for y0, y1 in ((4, MARGIN - 6), (img.height - MARGIN + 5, img.height - 5)):
@@ -426,6 +446,7 @@ def write_fixtures():
     out += c_grid("EXPECTED_BIG_NO_BUSES", grid_of(theme_big(NOTHING, SOUTH)))
     out += c_grid("EXPECTED_SMALL_NO_BUSES",
                   grid_of(theme_small(NOTHING, SOUTH)))
+    out += c_grid("EXPECTED_WIDE_NO_BUSES", grid_of(theme_wide(NOTHING)))
     path = os.path.join(ROOT, "firmware", "test", "test_sign",
                         "theme_fixtures.h")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -449,8 +470,7 @@ def main():
     sheet([("%s: %s" % (name, title), note, [draw])
            for name, title, note, draw in THEMES],
           os.path.join(HERE, "themes.png"))
-    sheet([("%s. %s" % (key, title), note, fns)
-           for key, title, note, fns in EXPLORED],
+    sheet([(title, note, [draw]) for title, note, draw in EXPLORED],
           os.path.join(HERE, "explored.png"))
 
 

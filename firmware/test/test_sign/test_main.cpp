@@ -340,6 +340,8 @@ static void test_themes_match_their_pictures() {
   assertGrid(EXPECTED_BIG_SORTED, render("BIG SORTED", board));
   assertGrid(EXPECTED_SMALL, render("SMALL", board));
   assertGrid(EXPECTED_SMALL_SORTED, render("SMALL SORTED", board));
+  assertGrid(EXPECTED_NORTHBOUND_BIG, render("NORTHBOUND BIG", board));
+  assertGrid(EXPECTED_SOUTHBOUND_BIG, render("SOUTHBOUND BIG", board));
 }
 
 static void test_a_direction_with_no_buses() {
@@ -347,6 +349,7 @@ static void test_a_direction_with_no_buses() {
   board.left.routes.clear();
   assertGrid(EXPECTED_BIG_NO_BUSES, render("BIG", board));
   assertGrid(EXPECTED_SMALL_NO_BUSES, render("SMALL", board));
+  assertGrid(EXPECTED_WIDE_NO_BUSES, render("NORTHBOUND BIG", board));
 }
 
 static void test_every_theme_copes_with_awkward_boards() {
@@ -366,6 +369,7 @@ static void test_every_theme_copes_with_awkward_boards() {
 
   themes::Board sparse;  // one route one way, nothing the other
   sparse.left.routes = {{"1", "", {{0, false}}}};
+  sparse.right.heading = wide.left.heading;
   boards.push_back(sparse);
 
   themes::Board crowded = sampleBoard();  // more routes than there are rows

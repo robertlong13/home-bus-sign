@@ -9,6 +9,7 @@ const Rgb COLORS[COLOR_COUNT] = {
     {0, 0, 0},        // OFF
     {255, 120, 0},    // ROUTE
     {255, 210, 150},  // DEST
+    {191, 157, 112},  // DEST_DIM
     {0, 230, 70},     // LIVE
     {130, 130, 150},  // SCHEDULED
     {0, 138, 42},     // LIVE_DIM
@@ -18,7 +19,7 @@ const Rgb COLORS[COLOR_COUNT] = {
     {255, 120, 0},    // NOTICE
 };
 
-const char COLOR_CODES[COLOR_COUNT + 1] = ".rdlsgth-n";
+const char COLOR_CODES[COLOR_COUNT + 1] = ".rdblsgth-n";
 
 // -------------------------------------------------------------------- fonts
 

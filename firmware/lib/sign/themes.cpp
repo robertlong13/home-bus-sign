@@ -35,6 +35,17 @@ static uint8_t timeColor(const BusTime &bus, size_t column) {
 
 static Side sorted(const Side &side) { return {side.heading, byNextBus(side.routes)}; }
 
+// Draws a route in the 5x7 font, or in the small one if it has four
+// characters, which don't fit at full size.
+static void drawRoute(const Put &put, int x, int y, const std::string &route,
+                      uint8_t color) {
+  if (route.size() <= 3) {
+    signlayout::drawText(put, x, y, route, color);
+  } else {
+    signlayout::drawSmall(put, x, y + 1, route.substr(0, 4), color);
+  }
+}
+
 // ---------------------------------------------------------------------- BIG
 // 5x7 font. Each panel has four rows: the route, then its next three buses in
 // right-aligned columns. A panel's content is 59 pixels wide.
@@ -51,12 +62,7 @@ static void bigPanel(const Put &put, int x0, const Side &side, bool highlight) {
     const int y = static_cast<int>(i) * signlayout::ROW_H;
     const uint8_t color =
         static_cast<int>(i) == first ? signlayout::DEST : signlayout::ROUTE;
-    if (r.route.size() <= 3) {
-      signlayout::drawText(put, x0, y, r.route, color);
-    } else {
-      // A four-character route only fits in the small font.
-      signlayout::drawSmall(put, x0, y + 1, r.route.substr(0, 4), color);
-    }
+    drawRoute(put, x0, y, r.route, color);
     for (size_t col = 0; col < r.times.size() && col < 3; col++) {
       signlayout::drawTextRight(put, x0 + 30 + static_cast<int>(col) * 14, y,
                                 std::to_string(r.times[col].minutes),
@@ -123,6 +129,50 @@ static void themeSmallSorted(const Put &put, const Board &board) {
   smallPanel(put, 66, sorted(board.right));
 }
 
+// --------------------------------------------------------------------- WIDE
+// 5x7 font, one direction across both panels: four rows of route, destination
+// spelled out, and the next three buses. The other direction isn't shown.
+
+static void widePanel(const Put &put, const Side &side) {
+  const std::vector<RouteTimes> &routes = side.routes;
+  if (routes.empty()) {
+    // With no destinations on show, the heading says which direction this is.
+    const std::string lines[2] = {side.heading.substr(0, 21), "NO BUSES"};
+    const uint8_t colors[2] = {signlayout::HEADING, signlayout::SCHEDULED};
+    for (int i = 0; i < 2; i++) {
+      signlayout::drawText(
+          put, (signlayout::WIDTH - signlayout::textWidth(lines[i])) / 2,
+          8 + i * signlayout::ROW_H, lines[i], colors[i]);
+    }
+    return;
+  }
+  const int first = soonest(routes);
+  for (size_t i = 0; i < routes.size() && i < 4; i++) {
+    const RouteTimes &r = routes[i];
+    const int y = static_cast<int>(i) * signlayout::ROW_H;
+    drawRoute(put, 0, y, r.route,
+              static_cast<int>(i) == first ? signlayout::DEST
+                                           : signlayout::ROUTE);
+    signlayout::drawText(put, 21, y, signlayout::shortDest(r.dest).substr(0, 11),
+                         signlayout::DEST_DIM);
+    for (size_t col = 0; col < r.times.size() && col < 3; col++) {
+      signlayout::drawTextRight(put, 99 + static_cast<int>(col) * 14, y,
+                                std::to_string(r.times[col].minutes),
+                                timeColor(r.times[col], col));
+    }
+  }
+}
+
+// These two are named for the directions on this sign. They show the left
+// and the right stop, whatever HEADING_LEFT and HEADING_RIGHT are set to.
+static void themeNorthboundBig(const Put &put, const Board &board) {
+  widePanel(put, board.left);
+}
+
+static void themeSouthboundBig(const Put &put, const Board &board) {
+  widePanel(put, board.right);
+}
+
 // ---------------------------------------------------------------------------
 
 const Theme THEMES[] = {
@@ -130,6 +180,8 @@ const Theme THEMES[] = {
     {"BIG SORTED", themeBigSorted},
     {"SMALL", themeSmall},
     {"SMALL SORTED", themeSmallSorted},
+    {"NORTHBOUND BIG", themeNorthboundBig},
+    {"SOUTHBOUND BIG", themeSouthboundBig},
 };
 const int THEME_COUNT = sizeof THEMES / sizeof THEMES[0];
 

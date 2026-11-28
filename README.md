@@ -4,7 +4,7 @@ An LED sign for above the front door showing the next three buses on each
 route, each way on Pacific Hwy, using live Transport NSW data and refreshing
 every 30 seconds.
 
-![The sign's four themes](mockups/themes.png)
+![The sign's themes](mockups/themes.png)
 
 | Panel | Stop | Stop number | Buses heading to |
 |---|---|---|---|
@@ -34,6 +34,8 @@ it's switched off.
 | BIG SORTED | The same, with rows reordered so the soonest route is on top |
 | SMALL | Smaller letters, which make room for a heading over each direction and a short destination beside each route |
 | SMALL SORTED | The same, with the soonest route on top |
+| NORTHBOUND BIG | Only the left panel's stop, across both panels: full-size numbers with each destination spelled out |
+| SOUTHBOUND BIG | The same for the right panel's stop |
 
 The stop numbers come from the Transport NSW stop finder. Check that the routes
 on the sign match the routes printed on the stops' signs. If they
