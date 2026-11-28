@@ -1,0 +1,28 @@
+# Copy this file to the CIRCUITPY drive as settings.toml and fill it in.
+
+CIRCUITPY_WIFI_SSID = "your-wifi-name"
+CIRCUITPY_WIFI_PASSWORD = "your-wifi-password"
+
+# Free key from https://opendata.transport.nsw.gov.au (see README step 1)
+TFNSW_API_KEY = "paste-your-api-key-here"
+
+# Top two rows: Pacific Hwy opp Crows Nest Station (towards Chatswood / Epping / Gladesville)
+STOP_TOP = "206530"
+# Bottom two rows: Crows Nest Station, Pacific Hwy (towards City / North Sydney / Manly)
+STOP_BOTTOM = "206515"
+
+# 5 to 100. LEDs are very bright indoors; 30-60 is usually plenty.
+BRIGHTNESS = 60
+
+# Don't show a bus leaving sooner than this many minutes (you can't catch it).
+HIDE_UNDER_MINUTES = 1
+
+# Sign goes dark overnight (Sydney time, 24-hour). Make them equal to never sleep.
+NIGHT_START = "23:30"
+NIGHT_END = "05:30"
+
+# Routes to leave off the sign, comma separated, e.g. "113,144"
+IGNORE_ROUTES = ""
+
+# How often to ask Transport NSW for new times (seconds, minimum 20)
+REFRESH_SECONDS = 30
