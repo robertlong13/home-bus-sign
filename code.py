@@ -51,12 +51,16 @@ STALE_AFTER = 5 * 60    # stop showing times we haven't refreshed for 5 minutes
 # ------------------------------------------------------------------ display
 
 displayio.release_displays()
+# These panels (label "64X32-32S", HUB75-E) scan all 32 rows one at a time
+# using five address lines and only the R1/G1/B1 data pins. rgbmatrix models
+# that as a 64-row panel whose bottom half (R2/G2/B2) doesn't exist, so the
+# matrix is twice the sign's height and the sign is drawn in the top half.
 matrix = rgbmatrix.RGBMatrix(
-    width=signlayout.WIDTH, height=signlayout.HEIGHT, bit_depth=4,
+    width=signlayout.WIDTH, height=signlayout.HEIGHT * 2, bit_depth=4,
     rgb_pins=[board.MTX_R1, board.MTX_G1, board.MTX_B1,
               board.MTX_R2, board.MTX_G2, board.MTX_B2],
     addr_pins=[board.MTX_ADDRA, board.MTX_ADDRB, board.MTX_ADDRC,
-               board.MTX_ADDRD],
+               board.MTX_ADDRD, board.MTX_ADDRE],
     clock_pin=board.MTX_CLK, latch_pin=board.MTX_LAT,
     output_enable_pin=board.MTX_OE, doublebuffer=True)
 display = framebufferio.FramebufferDisplay(matrix, auto_refresh=False)
@@ -77,15 +81,33 @@ def put(x, y, colour):
         bitmap[x, y] = colour
 
 
+# What the panels show now. Every refresh makes stray lines flash on the
+# panels, so the display is only redrawn when this would change.
+shown = None
+
+
 def show_message(line1, line2=""):
+    global shown
+    if shown == (line1, line2):
+        return
     bitmap.fill(0)
     signlayout.draw_message(put, line1, line2)
     display.refresh()
+    shown = (line1, line2)
 
 
 def blank():
+    global shown
+    if shown == "blank":
+        return
     bitmap.fill(0)
     display.refresh()
+    shown = "blank"
+
+
+def frame_key(departures, now):
+    return tuple((d.route, d.dest, tuple(signlayout.right_side(d, now)))
+                 for d in departures)
 
 
 # ------------------------------------------------------------------ network
@@ -141,6 +163,7 @@ def is_night(now):
 # --------------------------------------------------------------------- main
 
 def main():
+    global shown
     if not (SSID and API_KEY):
         show_message("CHECK", "SETTINGS.TOML")
         while True:
@@ -192,9 +215,12 @@ def main():
             top = busdata.upcoming(stops[STOP_TOP] or [], now, 2, HIDE_UNDER, IGNORE)
             bottom = busdata.upcoming(stops[STOP_BOTTOM] or [], now, 2,
                                       HIDE_UNDER, IGNORE)
-            bitmap.fill(0)
-            signlayout.draw_board(put, top, bottom, now)
-            display.refresh()
+            frame = (frame_key(top, now), frame_key(bottom, now))
+            if frame != shown:
+                bitmap.fill(0)
+                signlayout.draw_board(put, top, bottom, now)
+                display.refresh()
+                shown = frame
 
         time.sleep(1)
 

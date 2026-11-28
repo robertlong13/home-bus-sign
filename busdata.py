@@ -63,7 +63,8 @@ def parse_http_date(text):
     try:
         parts = text.split()
         day = int(parts[1])
-        month = MONTHS.index(parts[2][:3].title()) + 1
+        name = parts[2][:3]     # CircuitPython's str has no .title()
+        month = MONTHS.index(name[0].upper() + name[1:].lower()) + 1
         year = int(parts[3])
         h, mi, s = [int(p) for p in parts[4].split(":")]
         return epoch(year, month, day, h, mi, s)
