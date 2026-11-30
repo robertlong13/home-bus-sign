@@ -48,7 +48,7 @@ don't, look the stop up at transportnsw.info and put its number in `settings.tom
 | Adafruit **Matrix Portal S3** ([Core](https://core-electronics.com.au/adafruit-matrix-portal-s3-circuitpython-powered-internet-display.html)) | The brain. WiFi, plugs straight onto the back of the panel, no soldering |
 | 2 × DFRobot **64×32 RGB LED Matrix Panel, 4 mm pitch** ([Core](https://core-electronics.com.au/64x32-rgb-led-matrix-panel-4mm-pitch.html)) | The two together make a sign about 51 × 13 cm, with letters about 26 mm (1″) tall, readable from 15 ft. Any 64×32 HUB75 panel works with the same code: 5 mm pitch is about 64 × 16 cm (33 mm letters), 6 mm pitch is about 77 × 19 cm (40 mm letters). Each panel comes with a ribbon cable and power cable |
 | **Raspberry Pi USB-C power supply, 5.1 V 3 A** ([Core](https://core-electronics.com.au/raspberry-pi-4-official-power-supply-usb-c-5v-15w-white.html)) | Showing text draws well under 3 A. Keep BRIGHTNESS at 60 or below |
-| Optional: smoked/tinted acrylic sheet | A strip in front of the LEDs makes it look much more like a real bus sign |
+| Optional: smoked/tinted acrylic sheet | A strip in front of the LEDs makes it look much more like a real bus sign. The [enclosure](#enclosure) holds one cut to 520 × 135 × 3 mm |
 
 The panels are for indoor use. If the sign goes outside, even under an awning,
 it needs a weatherproof box.
@@ -64,6 +64,59 @@ it needs a weatherproof box.
 
 If the left and right halves of the text end up swapped, swap the two panels'
 positions. Don't change the code.
+
+## Enclosure
+
+A 3D-printed frame that holds the two panels side by side behind a tinted
+acrylic sheet and hangs on the wall. It is modeled in OpenSCAD in
+[cad/enclosure.scad](cad/enclosure.scad), adapted from
+Adafruit's [MatrixPortal S3 animated message board](https://learn.adafruit.com/matrixportal-circuitpython-animated-message-board)
+enclosure. The back is open.
+
+![The enclosure seen from behind](cad/preview/back.png)
+
+Brackets screw into the panels' own M3 holes. Each carries a dovetail tongue,
+and the top and bottom strips slide onto those lengthwise. The strips' front
+lips hold the acrylic against the panel faces, and the two sides cap the ends.
+The assembled frame is 526.6 × 141.6 × 46 mm.
+
+The Matrix Portal sits on the bottom edge on a 3 mm spacer plate, clamped under
+two raised brackets. The bottom strip has an opening for USB-C, flexing tabs
+over the UP and DOWN buttons and a pinhole for RESET.
+
+![The Matrix Portal on its spacer plate](cad/preview/board.png)
+
+The sign hangs on two French cleats. There are two wall cleats that take the
+same hanger: one sticks on with adhesive strips, the other screws on.
+
+![A hanger bracket on its wall cleat](cad/preview/hanger.png)
+
+**Printing**
+
+`cad/build.sh` exports each part to `cad/stl/` in its printing orientation and
+redraws the images above. It needs [OpenSCAD](https://openscad.org). The parts
+can also be exported one at a time by setting `part` in the Customizer.
+
+| Part | Print | Goes |
+| --- | --- | --- |
+| `strip` | 3 | Top of both panels, bottom of the panel without the board |
+| `strip_cutout` | 1 | Bottom of the panel with the board |
+| `bracket_joint` | 1 | Top, across the join between the panels |
+| `bracket_joint_raised` | 1 | Bottom, across the join, over the spacer plate |
+| `bracket_mid` | 1 | Bottom center of the panel without the board |
+| `bracket_mid_raised` | 1 | Bottom center of the panel with the board, over the spacer plate |
+| `bracket_hanger` | 2 | Top center of each panel |
+| `side` | 2 | Each end |
+| `portal_plate` | 1 | Under the Matrix Portal |
+| `wall_cleat_strip` or `wall_cleat_screw` | 2 | On the wall, 256 mm apart |
+
+The strips are 256 mm long, so on a 256 mm bed they print diagonally.
+`strip_test` and `strip_test_cutout` are short offcuts for checking the fit
+before printing the full strips.
+
+The dimensions at the top of the file were measured off these particular
+panels. Check them against yours, the M3 hole spacing above all, before
+printing.
 
 ## Software setup
 
