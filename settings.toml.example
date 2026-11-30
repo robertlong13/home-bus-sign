@@ -19,6 +19,12 @@ HEADING_RIGHT = "SOUTHBOUND"
 # 5 to 100. LEDs are very bright indoors; 30-60 is usually plenty.
 BRIGHTNESS = 60
 
+# 1 turns the picture upside down, for a sign mounted or stood the other way up.
+FLIP = 0
+
+# BRIGHTNESS, FLIP and the next four settings (down to IGNORE_ROUTES) can also
+# be changed while the sign is running, at http://bussign.local/options
+
 # Don't show a bus leaving sooner than this many minutes (you can't catch it).
 HIDE_UNDER_MINUTES = 1
 

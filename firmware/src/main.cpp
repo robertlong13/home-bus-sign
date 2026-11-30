@@ -5,13 +5,15 @@
 // from STOP_RIGHT, drawn by one of the themes in themes.h. The UP and DOWN
 // buttons step through the themes, and the choice is remembered.
 // Settings (WiFi, API key, stops, brightness, night hours) come from
-// ../settings.toml when the firmware is built.
+// ../settings.toml when the firmware is built. Some of them can then be
+// changed on the sign's /options web page, which also turns the picture
+// upside down for when the sign stands on a table.
 //
 // While running, http://bussign.local/ (or the sign's address) shows its status
 // and a text copy of what is on the panels, and /theme lists and changes the
-// theme. Over USB serial, "s" prints the status and "u"/"d" act as the
-// buttons. If OTA_PASSWORD is set, new firmware can be uploaded over WiFi at
-// /update (user name "sign").
+// theme. Over USB serial, "s" prints the status, "u"/"d" act as the buttons
+// and "f" flips the picture. If OTA_PASSWORD is set, new firmware can be
+// uploaded over WiFi at /update (user name "sign").
 
 #include <Arduino.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
@@ -75,6 +77,9 @@
 #ifndef BRIGHTNESS
 #define BRIGHTNESS 60  // percent
 #endif
+#ifndef FLIP
+#define FLIP 0  // 1: picture upside down
+#endif
 #ifndef HIDE_UNDER_MINUTES
 #define HIDE_UNDER_MINUTES 1
 #endif
@@ -106,13 +111,27 @@ static const int REFRESH = REFRESH_SECONDS < 20 ? 20 : REFRESH_SECONDS;
 #define WATCHDOG_SECONDS 180
 #endif
 
+// The options the /options page can change. Each starts at its settings.toml
+// value; a different value chosen on the page is remembered in `preferences`.
+static bool flip;                 // picture upside down
+static int brightness;            // percent
+static int hideUnder;             // minutes
 static int nightStart, nightEnd;  // minutes after midnight, Sydney time
+static String ignoreText;         // as typed, e.g. "113,144"
 static std::vector<std::string> ignoreRoutes;
 
+// "HH:MM" as minutes after midnight, or -1 if it isn't a time.
 static int hhmmToMinutes(const char *text) {
-  int h = 0, m = 0;
-  sscanf(text, "%d:%d", &h, &m);
+  int h = -1, m = -1;
+  if (sscanf(text, "%d:%d", &h, &m) != 2) return -1;
+  if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
   return h * 60 + m;
+}
+
+static String minutesToHhmm(int minutes) {
+  char text[8];
+  snprintf(text, sizeof text, "%02d:%02d", minutes / 60, minutes % 60);
+  return text;
 }
 
 static std::vector<std::string> splitRoutes(const char *text) {
@@ -160,7 +179,9 @@ static void present() {
     for (int x = 0; x < signlayout::WIDTH; x++) {
       if (frame[y][x] == shown[y][x]) continue;
       const signlayout::Rgb &c = signlayout::COLORS[frame[y][x]];
-      matrix->drawPixelRGB888(x, y, c.r, c.g, c.b);
+      matrix->drawPixelRGB888(flip ? signlayout::WIDTH - 1 - x : x,
+                              flip ? signlayout::HEIGHT - 1 - y : y, c.r, c.g,
+                              c.b);
       shown[y][x] = frame[y][x];
     }
   }
@@ -188,8 +209,7 @@ static void startDisplay() {
   config.min_refresh_rate = 200;
   matrix = new MatrixPanel_I2S_DMA(config);
   matrix->begin();
-  const int percent = constrain(BRIGHTNESS, 5, 100);
-  matrix->setBrightness8(percent * 255 / 100);
+  matrix->setBrightness8(brightness * 255 / 100);
   matrix->clearScreen();
 }
 
@@ -322,11 +342,9 @@ static void render() {
   const int64_t now = wallClock.now(mono);
   themes::Board board;
   board.left = {HEADING_LEFT,
-                busdata::nextByRoute(leftStop, now, HIDE_UNDER_MINUTES,
-                                     ignoreRoutes)};
+                busdata::nextByRoute(leftStop, now, hideUnder, ignoreRoutes)};
   board.right = {HEADING_RIGHT,
-                 busdata::nextByRoute(rightStop, now, HIDE_UNDER_MINUTES,
-                                      ignoreRoutes)};
+                 busdata::nextByRoute(rightStop, now, hideUnder, ignoreRoutes)};
   memset(frame, 0, sizeof frame);
   themes::THEMES[theme].draw(put, board);
   present();
@@ -343,6 +361,69 @@ static void setTheme(int index) {
   Serial.printf("theme %d of %d: %s\n", theme + 1, themes::THEME_COUNT,
                 themes::THEMES[theme].name);
   render();
+}
+
+// ------------------------------------------------------------------ options
+
+// A settings.toml time that isn't HH:MM counts as the usual one.
+static int timeOr(const char *text, int usual) {
+  const int minutes = hhmmToMinutes(text);
+  return minutes < 0 ? usual : minutes;
+}
+
+// Keeps only what a list of routes needs. The result goes into the /options
+// page as it is, so it mustn't contain quotes or angle brackets.
+static String cleanRoutes(const String &text) {
+  String out;
+  for (const char ch : text) {
+    if ((isalnum(ch) || ch == ',' || ch == ' ') && out.length() < 60) out += ch;
+  }
+  return out;
+}
+
+static const int BUILT_NIGHT_START = timeOr(NIGHT_START, 23 * 60 + 30);
+static const int BUILT_NIGHT_END = timeOr(NIGHT_END, 5 * 60 + 30);
+static const String BUILT_IGNORE = cleanRoutes(IGNORE_ROUTES);
+
+static void loadOptions() {
+  flip = preferences.getInt("flip", FLIP) != 0;
+  brightness = constrain(preferences.getInt("bright", BRIGHTNESS), 5, 100);
+  hideUnder = constrain(preferences.getInt("hide", HIDE_UNDER_MINUTES), 0, 30);
+  nightStart = preferences.getInt("nightStart", BUILT_NIGHT_START);
+  nightEnd = preferences.getInt("nightEnd", BUILT_NIGHT_END);
+  ignoreText = cleanRoutes(preferences.getString("ignore", BUILT_IGNORE));
+  ignoreRoutes = splitRoutes(ignoreText.c_str());
+}
+
+// Remembers an option only while it differs from settings.toml, so a later
+// change there still takes effect for options the page has left alone.
+static void keepInt(const char *key, int value, int builtIn) {
+  if (value != builtIn) {
+    preferences.putInt(key, value);
+  } else if (preferences.isKey(key)) {
+    preferences.remove(key);
+  }
+}
+
+static void saveOptions() {
+  keepInt("flip", flip, FLIP != 0);
+  keepInt("bright", brightness, constrain(BRIGHTNESS, 5, 100));
+  keepInt("hide", hideUnder, constrain(HIDE_UNDER_MINUTES, 0, 30));
+  keepInt("nightStart", nightStart, BUILT_NIGHT_START);
+  keepInt("nightEnd", nightEnd, BUILT_NIGHT_END);
+  if (ignoreText != BUILT_IGNORE) {
+    preferences.putString("ignore", ignoreText);
+  } else if (preferences.isKey("ignore")) {
+    preferences.remove("ignore");
+  }
+}
+
+static void setFlip(bool on) {
+  if (on == flip) return;
+  flip = on;
+  // Every LED moves, so start from a dark sign.
+  matrix->clearScreen();
+  memset(shown, 0, sizeof shown);
 }
 
 static void fetchBoth(int64_t mono) {
@@ -390,21 +471,29 @@ static void tick(int64_t mono) {
 // ------------------------------------------------------------------ buttons
 
 // A press is counted in an interrupt, so one made while the sign is busy
-// fetching isn't lost. An edge within 50 ms of the last one is contact bounce.
+// fetching isn't lost. The contacts bounce on the way down and on the way up,
+// so a press only counts if the button was up and nothing has changed for
+// DEBOUNCE_MS.
+static const uint32_t DEBOUNCE_MS = 250;
+
 struct Button {
   uint8_t pin;
   volatile uint32_t lastEdge;
+  volatile bool down;
   volatile uint32_t presses;
   uint32_t handled;
 };
-static Button upButton = {PIN_BUTTON_UP, 0, 0, 0};
-static Button downButton = {PIN_BUTTON_DOWN, 0, 0, 0};
+static Button upButton = {PIN_BUTTON_UP, 0, false, 0, 0};
+static Button downButton = {PIN_BUTTON_DOWN, 0, false, 0, 0};
 
 static void IRAM_ATTR onButtonEdge(void *arg) {
   Button *button = static_cast<Button *>(arg);
   const uint32_t now = millis();
-  const bool pressed = digitalRead(button->pin) == LOW;
-  if (pressed && now - button->lastEdge > 50) {
+  const bool low = digitalRead(button->pin) == LOW;
+  if (!low) {
+    button->down = false;
+  } else if (!button->down && now - button->lastEdge > DEBOUNCE_MS) {
+    button->down = true;
     button->presses = button->presses + 1;
   }
   button->lastEdge = now;
@@ -426,7 +515,9 @@ static int newPresses(Button &button) {
 }
 
 static void handleButtons() {
-  const int steps = newPresses(upButton) - newPresses(downButton);
+  int steps = newPresses(upButton) - newPresses(downButton);
+  // Upside down, the buttons have swapped places.
+  if (flip) steps = -steps;
   if (steps != 0) setTheme(theme + steps);
 }
 
@@ -479,7 +570,8 @@ static String statusText() {
          ", " + themes::THEMES[theme].name +
          " (the buttons change it, or see /theme)\n";
   out += "panel refresh " + String(matrix->calculated_refresh_rate) +
-         " Hz, brightness " + String(constrain(BRIGHTNESS, 5, 100)) + "%\n";
+         " Hz, brightness " + String(brightness) + "%, picture " +
+         (flip ? "upside down" : "right way up") + " (see /options)\n";
   out += "last restart: " + String(restartReason()) + "\n";
   out += "updates over WiFi " +
          String(OTA_PASSWORD[0] ? "on" : "off (no OTA_PASSWORD set)") + "\n\n";
@@ -512,10 +604,80 @@ static void handleThemePage() {
   server.send(200, "text/plain", out);
 }
 
+// /options is a form for the theme and the options saveOptions() remembers;
+// submitting it applies them.
+static void handleOptionsPage() {
+  if (server.method() == HTTP_POST) {
+    setFlip(server.hasArg("flip"));
+    if (server.hasArg("brightness")) {
+      brightness = constrain(server.arg("brightness").toInt(), 5, 100);
+      matrix->setBrightness8(brightness * 255 / 100);
+    }
+    if (server.hasArg("hide")) {
+      hideUnder = constrain(server.arg("hide").toInt(), 0, 30);
+    }
+    const int start = hhmmToMinutes(server.arg("nightStart").c_str());
+    const int end = hhmmToMinutes(server.arg("nightEnd").c_str());
+    if (start >= 0 && end >= 0) {
+      nightStart = start;
+      nightEnd = end;
+    }
+    if (server.hasArg("ignore")) {
+      ignoreText = cleanRoutes(server.arg("ignore"));
+      ignoreRoutes = splitRoutes(ignoreText.c_str());
+    }
+    saveOptions();
+    const int chosen = server.arg("theme").toInt() - 1;
+    if (chosen >= 0 && chosen < themes::THEME_COUNT && chosen != theme) {
+      setTheme(chosen);
+    } else {
+      render();
+    }
+    // Back to the form with a GET, so reloading it doesn't submit it again.
+    server.sendHeader("Location", "/options");
+    server.send(303, "text/plain", "saved\n");
+    return;
+  }
+
+  String out =
+      "<!doctype html><html><head><meta charset=utf-8>"
+      "<meta name=viewport content='width=device-width,initial-scale=1'>"
+      "<title>Bus sign</title><style>"
+      "body{font:16px sans-serif;max-width:24em;margin:1em auto;padding:0 1em}"
+      "label{display:block;margin:1em 0}input,select,button{font:inherit}"
+      "small{display:block;color:#777}</style></head><body>"
+      "<h1>Bus sign</h1><form method=post>"
+      "<label>Theme <select name=theme>";
+  for (int i = 0; i < themes::THEME_COUNT; i++) {
+    out += "<option value=" + String(i + 1) + (i == theme ? " selected>" : ">") +
+           themes::THEMES[i].name + "</option>";
+  }
+  out += "</select></label><label><input type=checkbox name=flip";
+  out += flip ? " checked" : "";
+  out += "> Picture upside down <small>for standing the sign on a table"
+         "</small></label>"
+         "<label>Brightness <input type=number name=brightness min=5 max=100 "
+         "value=" + String(brightness) + "> %</label>"
+         "<label>Hide buses leaving in under <input type=number name=hide "
+         "min=0 max=30 value=" + String(hideUnder) + "> minutes</label>"
+         "<label>Dark from <input type=time name=nightStart value=" +
+         minutesToHhmm(nightStart) + "> to <input type=time name=nightEnd "
+         "value=" + minutesToHhmm(nightEnd) +
+         "> <small>the same time twice: never dark</small></label>"
+         "<label>Routes to leave off <input name=ignore maxlength=60 value='" +
+         ignoreText + "'> <small>comma separated, e.g. 113,144</small></label>"
+         "<button>Save</button></form>"
+         "<p><a href=/>Status</a>";
+  if (OTA_PASSWORD[0]) out += " &middot; <a href=/update>Update firmware</a>";
+  out += "</p></body></html>";
+  server.send(200, "text/html", out);
+}
+
 static void startServices() {
   MDNS.begin(HOSTNAME);
   server.on("/", [] { server.send(200, "text/plain", statusText()); });
   server.on("/theme", handleThemePage);
+  server.on("/options", handleOptionsPage);
   server.begin();
   if (OTA_PASSWORD[0]) updater.setup(&server, "/update", UPDATE_USER, OTA_PASSWORD);
   servicesStarted = true;
@@ -534,12 +696,9 @@ static void startWatchdog() {
 void setup() {
   Serial.begin(115200);
   startWatchdog();
-  nightStart = hhmmToMinutes(NIGHT_START);
-  nightEnd = hhmmToMinutes(NIGHT_END);
-  ignoreRoutes = splitRoutes(IGNORE_ROUTES);
-
-  startDisplay();
   preferences.begin("sign");
+  loadOptions();
+  startDisplay();
   theme = themes::find(preferences.getString("theme", FIRST_THEME).c_str());
   startButtons();
 
@@ -560,6 +719,11 @@ void loop() {
     if (command == 's') Serial.print(statusText());
     if (command == 'u') setTheme(theme + 1);
     if (command == 'd') setTheme(theme - 1);
+    if (command == 'f') {
+      setFlip(!flip);
+      saveOptions();
+      render();
+    }
 #ifdef WATCHDOG_TEST
     if (command == 'h') {
       Serial.println("hanging on purpose");

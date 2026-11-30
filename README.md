@@ -110,6 +110,13 @@ bus data are working, the last error, and a text picture of what the panels
 are showing. **http://bussign.local/theme** lists the themes and changes the
 theme, for when the buttons are out of reach.
 
+**http://bussign.local/options** changes the theme, brightness, night hours,
+routes to leave off and how soon a bus is hidden, without rebuilding. It also
+turns the picture upside down, for standing the sign on a table instead of
+hanging it (the two buttons swap roles to match). Anything changed there
+overrides `settings.toml` and is remembered when the sign is switched off; set
+it back to the `settings.toml` value and that file is in charge of it again.
+
 To update the sign without unplugging it, set `OTA_PASSWORD` in
 `settings.toml` and upload once over USB. After that:
 
